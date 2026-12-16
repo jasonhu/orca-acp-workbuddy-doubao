@@ -9,6 +9,7 @@
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -104,6 +105,10 @@ def _pop(argv, flag, cast=str, default=None):
     return val
 
 
+def _slug(name):
+    return re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "-", str(name).strip().lower()).strip("-")
+
+
 def apply_config(c, sid, cfg, val, quiet):
     """切模型/强度，并用返回的 configOptions 校验是否真的生效。"""
     _, r = c.call("session/set_config_option",
@@ -114,7 +119,7 @@ def apply_config(c, sid, cfg, val, quiet):
         if o.get("id") == cfg:
             cur = o.get("currentValue") or ""
             break
-    ok = cur == val or cur.startswith(str(val))
+    ok = cur == val or cur.startswith(str(val)) or _slug(cur) == _slug(val)
     if not quiet:
         print("  %s=%r -> %s（当前 %r）" % (cfg, val, "生效" if ok else "未生效", cur))
     return ok, cur
