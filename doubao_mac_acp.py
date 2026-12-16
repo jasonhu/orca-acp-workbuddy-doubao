@@ -734,6 +734,7 @@ class Bridge:
         if s.cwd:
             pre = ("【工作目录】你当前的工作目录是 %s 。\n"
                    "读写文件、执行命令都以它为基准；用户说「当前目录 / 这里 / 这个项目」时指的就是它。\n"
+                   "执行 shell 命令前先 cd 到该目录（例如 `cd <目录> && 你的命令`），不要用默认目录。\n"
                    "不要用豆包自己的聊天目录（~/Doubao/chats/...）当工作目录。\n\n" % s.cwd)
         head = (s.system_prompt or "").strip()
         if len(head) > 3000:

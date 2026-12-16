@@ -392,6 +392,21 @@ DOUBAO_PROFILE="$HOME/Library/Application Support/Doubao" python3 doubao_mac_acp
 ./acp_smoke.py --bridge workbuddy_mac_acp.py "1+1 等于几？只回答数字。"
 ```
 
+### 工作目录
+
+两座桥都会在**首轮**把 Orca 的工作目录写进提问前言：
+
+```
+【工作目录】你当前的工作目录是 <cwd> 。
+读写文件、执行命令都以它为基准；用户说「当前目录 / 这里 / 这个项目」时指的就是它。
+执行 shell 命令前先 cd 到该目录（例如 `cd <目录> && 你的命令`），不要用默认目录。
+```
+
+原因：豆包默认在 `~/Doubao/chats/<日期>/new-chat-N`、WorkBuddy 默认在
+`~/WorkBuddy/<时间戳>` 干活，不说清楚它就读不到你仓库里的文件；而且即使说了，
+它执行 `pwd` 之类命令时仍可能用默认 shell 目录，所以最后那句「先 cd」是必需的。
+后续轮次不再重复前言（`first` 标记）。
+
 ### 关键机制（都踩过坑）
 
 | 用途 | 做法 |

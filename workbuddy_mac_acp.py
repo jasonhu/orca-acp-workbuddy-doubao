@@ -503,6 +503,28 @@ class WBridge:
         ]
 
     # ---- 发送（占界面，尽量短）----
+    def build_question(self, sess, text):
+        """首轮把 Orca 的工作目录告诉 WorkBuddy。
+
+        实测它默认在自己的临时工作区（~/WorkBuddy/<时间戳>）里干活，
+        不说明的话问「当前目录/这个项目」它会答那边、文件也读不到。
+        """
+        if not sess.get("first"):
+            return text
+        parts = []
+        cwd = (sess.get("cwd") or "").strip()
+        if cwd:
+            parts.append(
+                "【工作目录】你当前的工作目录是 %s 。\n"
+                "读写文件、执行命令都以它为基准；用户说「当前目录 / 这里 / 这个项目」时指的就是它。\n"
+                   "执行 shell 命令前先 cd 到该目录（例如 `cd <目录> && 你的命令`），不要用默认目录。\n"
+                "不要用 WorkBuddy 自己的临时工作区（~/WorkBuddy/...）当工作目录。" % cwd)
+        head = (sess.get("system_prompt") or "").strip()
+        if head:
+            parts.append(head[:3000])
+        parts.append("【用户消息】\n" + text)
+        return "\n\n".join(parts)
+
     def send_prompt(self, sid, sess, text):
         page = self.get_page()
         # 两个 bot = 两个桥进程，都点同一个窗口；进程内锁不够，再加一把文件锁。
@@ -522,6 +544,7 @@ class WBridge:
                     raise RuntimeError("点不到「新建任务」")
                 sess["new_task"] = False
 
+            text = self.build_question(sess, text)
             before = db_ids()
             # 防串轮：记下发送前的记录大小与上一轮答案，完成判定必须"变大且不同"
             sess["baseline_size"] = os.path.getsize(transcript_file(sess.get("cid")))                 if sess.get("cid") and transcript_file(sess.get("cid")) else 0
@@ -658,8 +681,14 @@ class WBridge:
             try:
                 self.get_page()
                 known = self.cid_map.get(sid)
-                self.sessions[sid] = {"cid": known, "new_task": not known,
-                                      "cancelled": threading.Event()}
+                meta = p.get("_meta") or {}
+                self.sessions[sid] = {
+                    "cid": known, "new_task": not known,
+                    "cancelled": threading.Event(),
+                    "cwd": p.get("cwd") or "",
+                    "system_prompt": (meta.get("systemPrompt") or meta.get("system_prompt") or ""),
+                    "first": not known,
+                }
                 if known:
                     log("会话 %s 恢复对话 %s" % (sid, known[:8]))
                 log("session/%s -> %s" % ("new" if method == "session/new" else "load", sid))
