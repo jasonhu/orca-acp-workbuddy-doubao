@@ -412,6 +412,12 @@ DOUBAO_PROFILE="$HOME/Library/Application Support/Doubao" python3 doubao_mac_acp
 后续轮次不再重复前言（`first` 标记）。如果窗口/对话丢了、只能新开，
 `first` 会被复位，前言会重新发一次——这样新会话仍然知道工作目录在哪。
 
+### 断连自愈
+
+WorkBuddy 重启、窗口重载、调试连接被回收时，CDP 的 WebSocket 会断。桥会在取页面时
+检查连接是否还活着，断了就重连并重新选页；如果这一轮还没发出去，会重连后自动重试一次
+（已发出的不重试，避免重复发送）。
+
 ### WorkBuddy 按步骤回吐
 
 一轮里 transcript 会按顺序写出 `reasoning → function_call → function_call_result →

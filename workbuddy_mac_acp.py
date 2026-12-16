@@ -506,14 +506,35 @@ class WBridge:
             })
 
     # ---- 页面 ----
+    def ensure_cdp(self):
+        """拿到一条活着的 CDP 连接；页面/连接失效就重连。"""
+        page = self.page
+        if page is not None and not getattr(page.cdp, "dead", False):
+            return page.cdp
+        if page is not None:
+            log("CDP 连接已失效，重新连接")
+            try:
+                page.cdp.close()
+            except Exception:
+                pass
+            self.page = None
+        if not ensure_app():
+            raise RuntimeError("WorkBuddy 没起来（端口 %d）" % PORT)
+        base.set_port(PORT)
+        self.cdp = base.Cdp()
+        return self.cdp
+
     def get_page(self):
         with self.page_lock:
             if self.page is not None:
-                return self.page
-            if not ensure_app():
-                raise RuntimeError("WorkBuddy 没起来（端口 %d）" % PORT)
-            base.set_port(PORT)
-            cdp = base.Cdp()
+                try:
+                    if not getattr(self.page.cdp, "dead", False) and self.page.js("1") == 1:
+                        return self.page
+                except Exception:
+                    pass
+                log("缓存的页面不可用，重新选")
+                self.page = None
+            cdp = self.ensure_cdp()
             # 逐个页面试：WorkBuddy 会额外开「搜索浮层」等同源页面，
             # 只看 URL 或只查一次 DOM 都会选错，所以这里要求「真的能就绪」。
             tid = None
@@ -551,7 +572,10 @@ class WBridge:
                     cdp.close()
                 except Exception:
                     pass
+                self.page = None
+                base.set_port(PORT)
                 cdp = base.Cdp()
+                self.cdp = cdp
                 tid = app_page(cdp)
                 if not tid:
                     raise RuntimeError("WorkBuddy 重启后仍然没有页面")
@@ -663,6 +687,7 @@ class WBridge:
             if not page.send_js():
                 raise RuntimeError("点不到发送键")
 
+            sess["sent"] = True
             sess["first"] = False          # 前言只发首轮
             log("会话 %s 已发送（%d 字，工作目录 %s）"
                 % (sid, len(text), sess.get("cwd") or "-"))
@@ -790,7 +815,19 @@ class WBridge:
             self.reply(rid, error={"code": -32602, "message": "unknown sessionId"})
             return
         try:
-            self.send_prompt(sid, sess, text)
+            try:
+                sess["sent"] = False
+                self.send_prompt(sid, sess, text)
+            except Exception as e:
+                if "CDP" in str(e) and not sess.get("sent"):
+                    log("发送前连接断了，重连后重试一次")
+                    self.page = None
+                    self.cdp = None
+                    time.sleep(1.0)
+                    sess["sent"] = False
+                    self.send_prompt(sid, sess, text)
+                else:
+                    raise
             # seen_ids 在 send_prompt 里、发送之前就记好了
             done, emitted = self.wait_answer(sid, sess)
             if sess["cancelled"].is_set():
