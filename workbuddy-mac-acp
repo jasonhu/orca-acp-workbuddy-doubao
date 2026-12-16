@@ -1,0 +1,5 @@
+#!/bin/bash
+# 给 Orca 直接拉起的 WorkBuddy 入口（stdio ACP）。
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+exec /usr/bin/env python3 "$HERE/workbuddy_mac_acp.py" "$@"

@@ -1,0 +1,750 @@
+# -*- coding: utf-8 -*-
+"""workbuddy_mac_acp.py — 把 macOS 版 WorkBuddy 接成 Orca 原生 agent（ACP over stdio）。
+
+设计要点（全部来自实测）：
+
+  1. **不抢焦点**：全程不调用 activate。切会话/输入/发送都用页面内 JS 或 CDP 事件，
+     实测在 Orca 前台时同样生效。唯一前提：WorkBuddy 窗口别最小化（最小化后停渲染）。
+  2. **会话身份**用 `data-conversation-id`，与 `workbuddy.db` 的 `sessions.id` 一致。
+     注意 `localStorage['claw.activeConversationId']` 是**过期**的，不能用来判断当前会话。
+  3. **发送**：JS 点「新建任务」→ JS 聚焦编辑器 → Input.insertText → JS 点「发送」。
+     会话是发出第一条消息才创建的，所以用「发送前后 DB 的 id 差集」认领新会话。
+  4. **等答案**：不碰界面，轮询 `sessions.status`：working → completed。
+  5. **取答案**：读 `~/.workbuddy/projects/*/<cid>.jsonl` 里最后一条
+     `type=message, role=assistant` 的 `content[].text`（Markdown 原文）。
+     所以切走之后照样能拿到，不需要把界面切回去。
+  6. 没有逐字流式：transcript 是回合级写入，整段回给 Orca。
+
+用法：
+    python3 workbuddy_mac_acp.py --check
+    python3 workbuddy_mac_acp.py --acp
+"""
+from __future__ import annotations
+
+import fcntl
+import glob
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import acp_base as base               # 中立的 CDP/ACP 基座
+
+PORT = int(os.environ.get("WB_MAC_PORT", "9223"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.environ.get("WB_MAC_LOG", os.path.join(HERE, "workbuddy_bridge.log"))
+APP = "/Applications/WorkBuddy.app/Contents/MacOS/Electron"
+DATA = os.path.expanduser("~/.workbuddy")
+DB = os.path.join(DATA, "workbuddy.db")
+PROJECTS = os.path.join(DATA, "projects")
+
+SEL_NEW = 'button[aria-label="新建任务"]'
+SEL_EDITOR = '[contenteditable="true"]'
+# 优先取对话输入区里的那个编辑器：页面上还有搜索框等 contenteditable
+JS_ED = ("(document.querySelector('[data-testid=\"conversation-input\"] [contenteditable=\"true\"]')"
+         "||document.querySelector('[contenteditable=\"true\"]'))")
+SEL_SEND = 'button[aria-label="发送"]'
+SEL_MD = ".cr-markdown"
+SEL_CARD = ".cb-agent-card"
+
+UI_LOCK_FILE = os.path.join(HERE, "workbuddy_ui.lock")
+SESSIONS_FILE = os.path.join(HERE, "workbuddy_sessions.json")
+TIMEOUT = int(os.environ.get("WB_MAC_TIMEOUT", "600"))
+POLL = float(os.environ.get("WB_MAC_POLL", "1.5"))
+
+
+def log(msg):
+    line = "%s pid=%d %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), msg)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+    try:
+        sys.stderr.write("[wb-mac] " + msg + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ 本地库
+def db_ids():
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+    try:
+        return {r[0] for r in con.execute("select id from sessions")}
+    finally:
+        con.close()
+
+
+def db_row(cid):
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=3)
+    try:
+        r = con.execute("select status,title from sessions where id=?", (cid,)).fetchone()
+        return (r[0], r[1]) if r else (None, None)
+    finally:
+        con.close()
+
+
+def load_cid_map():
+    try:
+        with open(SESSIONS_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_cid_map(m):
+    try:
+        tmp = "%s.%d.tmp" % (SESSIONS_FILE, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(m, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, SESSIONS_FILE)
+    except Exception as e:
+        log("保存会话表失败：%r" % (e,))
+
+
+def transcript_file(cid):
+    if not cid:
+        return None
+    fs = glob.glob(os.path.join(PROJECTS, "*", "%s.jsonl" % cid))
+    return fs[0] if fs else None
+
+
+def transcript_answer(cid):
+    """读该会话最后一条助手消息的纯文本（Markdown 原文）。"""
+    f = transcript_file(cid)
+    if not f:
+        return ""
+    try:
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except Exception:
+        return ""
+    for ln in reversed(lines):
+        try:
+            d = json.loads(ln)
+        except Exception:
+            continue
+        if d.get("type") != "message" or d.get("role") != "assistant":
+            continue
+        c = d.get("content") or []
+        blocks = c if isinstance(c, list) else (json.loads(c) if isinstance(c, str) else [])
+        return "".join(b.get("text", "") for b in blocks if isinstance(b, dict)).strip()
+    return ""
+
+
+# ------------------------------------------------------------------ 应用
+def port_open():
+    try:
+        base.set_port(PORT)
+        base.http_json("/json/version", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_app():
+    if port_open():
+        return True
+    for n in ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"):
+        try:
+            os.unlink(os.path.join(DATA, "app", n))
+        except OSError:
+            pass
+    if not os.path.exists(APP):
+        log("找不到 WorkBuddy")
+        return False
+    log("启动 WorkBuddy（带调试端口，不激活窗口）")
+    with open(os.path.join(HERE, "workbuddy_app.log"), "ab") as errf:
+        subprocess.Popen([APP, "--remote-debugging-port=%d" % PORT,
+                          "--remote-allow-origins=*",
+                          # 窗口被别的应用挡住时也继续渲染，否则输入会落空
+                          "--disable-backgrounding-occluded-windows",
+                          "--disable-renderer-backgrounding"],
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=errf)
+    end = time.time() + 60
+    while time.time() < end:
+        if port_open():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def app_page(cdp):
+    pages = [t for t in cdp.call("Target.getTargets").get("targetInfos", [])
+             if t.get("type") == "page"]
+    for t in pages:
+        if "index.html" in (t.get("url") or ""):
+            return t["targetId"]
+    return pages[0]["targetId"] if pages else None
+
+
+# ------------------------------------------------------------------ 页面
+class WBPage(base.Page):
+    # ---- 基础 ----
+    def ready(self, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                if self.has(SEL_EDITOR):
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.4)
+        return False
+
+    def titlebar(self):
+        try:
+            return self.js("""(()=>{const e=[...document.querySelectorAll('[data-testid*="titlebar"] *')]
+              .map(x=>(x.innerText||'').trim()).filter(t=>t.length>1&&t.length<40);
+              return e.length?e[0]:'';})()""") or ""
+        except Exception:
+            return ""
+
+    def cards(self):
+        try:
+            raw = self.js("""JSON.stringify([...document.querySelectorAll('%s')]
+              .map(c=>({id:c.getAttribute('data-conversation-id')||'',
+                        text:(c.innerText||'').trim().replace(/\\s+/g,' ')})))""" % SEL_CARD)
+            return json.loads(raw) if raw else []
+        except Exception:
+            return []
+
+    # ---- 不激活窗口的动作 ----
+    def focus_editor(self):
+        try:
+            return bool(self.js("(()=>{const e=%s;if(!e)return 0;e.focus();return 1;})()" % JS_ED))
+        except Exception:
+            return False
+
+    def insert(self, text):
+        self.cdp.call("Input.insertText", {"text": text}, session_id=self.session_id)
+
+    def editor_empty(self):
+        """Slate 的空态标记；比 innerText 长度可靠（占位符也算 innerText）。"""
+        try:
+            return bool(self.js("""(()=>{const e=%s;return !!(e&&e.querySelector('[data-cb-empty-leaf="true"]'));})()""" % JS_ED))
+        except Exception:
+            return True
+
+    def draft_len(self):
+        try:
+            return int(self.js("(()=>{const e=%s;return e?(e.innerText||'').trim().length:0;})()" % JS_ED) or 0)
+        except Exception:
+            return 0
+
+    def clear_draft(self):
+        if self.editor_empty():
+            return
+        self.focus_editor()
+        self.js("""(()=>{const e=%s;const s=window.getSelection(),
+          r=document.createRange();r.selectNodeContents(e);s.removeAllRanges();s.addRange(r);return 1;})()"""
+                % JS_ED)
+        for k in ("keyDown", "keyUp"):
+            self.cdp.call("Input.dispatchKeyEvent",
+                          {"type": k, "key": "Backspace", "code": "Backspace",
+                           "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8},
+                          session_id=self.session_id)
+        time.sleep(0.3)
+
+    def click_js(self, selector):
+        """页面内点击：不需要窗口焦点，实测比坐标点击可靠。"""
+        try:
+            return self.js("(()=>{const b=document.querySelector('%s');"
+                           "if(!b)return 'no';b.click();return 'ok';})()" % selector) == "ok"
+        except Exception:
+            return False
+
+    def switch_to(self, cid, timeout=15):
+        """切到指定会话，并等标题栏确认。"""
+        end = time.time() + timeout
+        while time.time() < end:
+            ok = self.js("""(()=>{const c=document.querySelector('[data-conversation-id="%s"]');
+              if(!c)return 'no';c.click();return 'ok';})()""" % cid) == "ok"
+            if ok:
+                time.sleep(1.2)
+                if self.selected_cid() == cid:
+                    return True
+                time.sleep(1.0)
+                if self.selected_cid() == cid:
+                    return True
+            time.sleep(0.5)
+        return False
+
+    def new_task(self):
+        if not self.click_js(SEL_NEW):
+            return False
+        time.sleep(1.8)
+        return self.ready(20)
+
+    def send_js(self):
+        return self.click_js(SEL_SEND)
+
+    def done(self):
+        try:
+            return int(self.js("document.querySelectorAll('.conversation-finished-footer').length") or 0) > 0
+        except Exception:
+            return False
+
+    def stop_js(self):
+        """点「停止」。注意不能用 offsetParent 判可见：这个按钮在 fixed 容器里，
+        offsetParent 恒为 null（实测因此一直点不到），改用尺寸判断。"""
+        try:
+            return self.js("""(()=>{const s=[...document.querySelectorAll('[aria-label*="停止"]')]
+              .filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0;})[0];
+              if(!s)return 'no';s.click();return 'ok';})()""") == "ok"
+        except Exception:
+            return False
+
+    def current_model(self):
+        try:
+            aria = self.js("""(()=>{const b=document.querySelector('[aria-label^="Select model"]');
+              return b?b.getAttribute('aria-label'):'';})()""") or ""
+            return aria.split(":", 1)[1].strip() if ":" in aria else aria.strip()
+        except Exception:
+            return ""
+
+    def menu_open(self):
+        try:
+            n = self.js("document.querySelectorAll('[role=\"option\"].cr-model-selector__item').length")
+            return int(n or 0) > 0
+        except Exception:
+            return False
+
+    def close_menu(self):
+        """把模型菜单关掉。
+
+        踩过：菜单开着时再点触发器反而是「关闭」，随后读选项就是空的（切模型因此失败）。
+        """
+        if not self.menu_open():
+            return
+        for k in ("keyDown", "keyUp"):
+            self.cdp.call("Input.dispatchKeyEvent",
+                          {"type": k, "key": "Escape", "code": "Escape",
+                           "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27},
+                          session_id=self.session_id)
+        time.sleep(0.4)
+        if self.menu_open():
+            self.click_js('[aria-label^="Select model"]')
+            time.sleep(0.4)
+
+    def open_menu(self, timeout=4.0):
+        self.close_menu()
+        if not self.click_js('[aria-label^="Select model"]'):
+            return False
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.menu_open():
+                return True
+            time.sleep(0.25)
+        return False
+
+    def models(self):
+        """点开模型菜单，读出 [{name, credits, selected}]；读完关掉。"""
+        try:
+            if not self.open_menu():
+                return []
+            raw = self.js("""JSON.stringify([...document.querySelectorAll('[role="option"].cr-model-selector__item')]
+              .map(e=>{const n=e.querySelector('.cr-model-selector__item-name');
+                const c=e.querySelector('.cr-model-selector__item-credits');
+                return {name:(n?n.innerText:'').trim(), credits:(c?c.innerText:'').trim(),
+                        selected:e.getAttribute('aria-selected')==='true'};}))""")
+            out = json.loads(raw) if raw else []
+        except Exception:
+            out = []
+        self.close_menu()
+        return [x for x in out if x.get("name")]
+
+    def set_model(self, name):
+        try:
+            if not self.open_menu():
+                return False, "打不开模型菜单"
+
+            ok = self.js("""(()=>{const it=[...document.querySelectorAll('[role="option"].cr-model-selector__item')]
+              .find(e=>{const n=e.querySelector('.cr-model-selector__item-name');
+                        return n&&n.innerText.trim()===%r;});
+              if(!it)return 'no';it.click();return 'ok';})()""" % name) == "ok"
+            time.sleep(1.5)
+            cur = self.current_model()
+            return (ok and cur == name), cur
+        except Exception as e:
+            return False, repr(e)
+
+    def selected_cid(self):
+        """当前显示的会话 id（卡片带 _selected_ 类）。比 localStorage 那个键可靠。"""
+        try:
+            return self.js("""(()=>{const c=document.querySelector('.cb-agent-card[class*="_selected_"]');
+              return c?c.getAttribute('data-conversation-id'):'';})()""") or ""
+        except Exception:
+            return ""
+
+
+# ------------------------------------------------------------------ ACP
+class WBridge:
+    def __init__(self):
+        self.sessions = {}          # sid -> {cid, new_task, cancelled}
+        self.page = None
+        self.page_lock = threading.Lock()
+        self.ui_lock = threading.RLock()  # 可重入：send_prompt 持锁时会再进 get_page()
+        self.out_lock = threading.Lock()
+        self.model = ""
+        self.mode = "default"
+        self.catalog = []          # [{name, credits}]
+        self.cid_map = load_cid_map()
+
+    # ---- 传输 ----
+    def send(self, obj):
+        line = json.dumps(obj, ensure_ascii=False)
+        with self.out_lock:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def reply(self, rid, result=None, error=None):
+        if rid is None:
+            return
+        if error is not None:
+            self.send({"jsonrpc": "2.0", "id": rid, "error": error})
+        else:
+            self.send({"jsonrpc": "2.0", "id": rid, "result": result or {}})
+
+    def chunk(self, sid, text):
+        if text:
+            self.notify("session/update", {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text", "text": text}},
+            })
+
+    # ---- 页面 ----
+    def get_page(self):
+        with self.page_lock:
+            if self.page is not None:
+                return self.page
+            if not ensure_app():
+                raise RuntimeError("WorkBuddy 没起来（端口 %d）" % PORT)
+            base.set_port(PORT)
+            cdp = base.Cdp()
+            tid = app_page(cdp)
+            if not tid:
+                raise RuntimeError("WorkBuddy 里没有页面")
+            page = WBPage(cdp, tid, cdp.call("Target.attachToTarget",
+                                             {"targetId": tid, "flatten": True})["sessionId"])
+            if not page.ready(60):
+                raise RuntimeError("WorkBuddy 界面没加载出输入框（窗口是不是被最小化了？）")
+            self.page = page
+            self.model = page.current_model() or self.model
+            if not self.catalog:
+                for attempt in (1, 2, 3):
+                    try:
+                        with self.ui_lock:
+                            self.catalog = page.models()
+                    except Exception as e:
+                        log("读模型清单失败（第 %d 次）：%r" % (attempt, e))
+                    if self.catalog:
+                        break
+                    time.sleep(1.0)
+                if self.catalog:
+                    log("读到 %d 个模型，当前 %r" % (len(self.catalog), self.model))
+                else:
+                    log("模型清单读不到，先只上报当前模型 %r" % (self.model,))
+            return page
+
+    def config_options(self):
+        models = [m["name"] for m in self.catalog] if self.catalog else []
+        if not models:
+            models = [self.model] if self.model else ["Hy4 flash"]
+        cur = self.model if self.model in models else models[0]
+        return [
+            {"id": "mode", "name": "权限模式", "type": "select", "category": "mode",
+             "currentValue": self.mode,
+             "options": [{"value": "default", "name": "每次询问"},
+                         {"value": "fullAccess", "name": "完全访问"}]},
+            {"id": "model", "name": "模型", "type": "select", "category": "model",
+             "currentValue": cur,
+             "options": [{"value": m, "name": m} for m in models]},
+        ]
+
+    # ---- 发送（占界面，尽量短）----
+    def send_prompt(self, sid, sess, text):
+        page = self.get_page()
+        # 两个 bot = 两个桥进程，都点同一个窗口；进程内锁不够，再加一把文件锁。
+        with self.ui_lock, open(UI_LOCK_FILE, "a+") as lf:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                pass
+            if not page.ready(20):
+                page = self.get_page()
+            # 切到本会话的对话
+            if sess.get("cid"):
+                if not page.switch_to(sess["cid"]):
+                    raise RuntimeError("切不到这条会话（卡片没找到）")
+            elif sess.get("new_task"):
+                if not page.new_task():
+                    raise RuntimeError("点不到「新建任务」")
+                sess["new_task"] = False
+
+            before = db_ids()
+            # 防串轮：记下发送前的记录大小与上一轮答案，完成判定必须"变大且不同"
+            sess["baseline_size"] = os.path.getsize(transcript_file(sess.get("cid")))                 if sess.get("cid") and transcript_file(sess.get("cid")) else 0
+            sess["prev_answer"] = transcript_answer(sess.get("cid")) if sess.get("cid") else ""
+            page.clear_draft()
+            if not page.focus_editor():
+                raise RuntimeError("聚焦不到输入框")
+            page.insert(text)
+            time.sleep(0.6)
+            digest = re.sub(r"\s+", "", text)[:10]
+            got = re.sub(r"\s+", "", page.js(
+                "(()=>{const e=%s;return e?e.innerText:'';})()" % JS_ED) or "")
+            if page.editor_empty() or (digest and digest not in got):
+                raise RuntimeError("文字没进输入框（窗口可能被最小化/被挡住）")
+
+            if not page.send_js():
+                raise RuntimeError("点不到发送键")
+
+            # 认领会话：新任务会新建会话；老会话状态变 working
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                time.sleep(0.5)
+                if sess.get("cid"):
+                    st, _ = db_row(sess["cid"])
+                    f = transcript_file(sess["cid"])
+                    grew = bool(f) and os.path.getsize(f) > int(sess.get("baseline_size") or 0)
+                    if st == "working" or grew:
+                        return
+                new = db_ids() - before
+                if new:
+                    cid = sorted(new)[0]
+                    sess["cid"] = cid
+                    self.cid_map[sid] = cid
+                    save_cid_map(self.cid_map)
+                    log("会话 %s 认领到 WorkBuddy 对话 %s" % (sid, cid[:8]))
+                    return
+            raise RuntimeError("发送后没看到新会话/状态变化")
+
+    # ---- 等答案（不碰界面）----
+    def wait_answer(self, sid, sess):
+        cid = sess.get("cid")
+        if not cid:
+            raise RuntimeError("没有认领到 WorkBuddy 会话，拿不到答案")
+        t0 = time.time()
+        last_sent = 0
+        last_size, last_change = 0, time.time()
+        while time.time() - t0 < TIMEOUT:
+            if sess["cancelled"].is_set():
+                try:
+                    with self.ui_lock:
+                        self.page and self.page.stop_js()
+                except Exception:
+                    pass
+                return None
+            st, _ = db_row(cid)
+            f = transcript_file(cid)
+            size = os.path.getsize(f) if f and os.path.exists(f) else 0
+            if st == "completed" and size > int(sess.get("baseline_size") or 0):
+                ans = transcript_answer(cid)
+                if ans and ans != (sess.get("prev_answer") or ""):
+                    sess["prev_answer"] = ans
+                    return ans
+            # 进度：用记录文件的变化做个心跳（不打扰界面）
+            f = transcript_file(cid)
+            if f:
+                try:
+                    sz = os.path.getsize(f)
+                    if sz != last_size:
+                        last_size, last_change = sz, time.time()
+                    if sz > last_sent + 4000:
+                        last_sent = sz
+                        log("会话 %s 后台生成中（记录 %d 字节）" % (sid, sz))
+                except OSError:
+                    pass
+            # 看门狗：状态还是 working、记录 4 分钟没长 → 当作卡住，按停并报错
+            if st == "working" and time.time() - last_change > 240:
+                log("会话 %s 疑似卡住（4 分钟无产出），按停" % sid)
+                try:
+                    with self.ui_lock:
+                        self.page and self.page.switch_to(cid)
+                        self.page and self.page.stop_js()
+                except Exception:
+                    pass
+                return "（WorkBuddy 这一轮卡住了：四分钟没有产出，已按停。请重试。）"
+            time.sleep(POLL)
+        return None
+
+    def run_turn(self, sid, rid, text):
+        sess = self.sessions.get(sid)
+        if not sess:
+            self.reply(rid, error={"code": -32602, "message": "unknown sessionId"})
+            return
+        try:
+            self.send_prompt(sid, sess, text)
+            ans = self.wait_answer(sid, sess)
+            if ans is None:
+                if sess["cancelled"].is_set():
+                    self.reply(rid, {"stopReason": "cancelled"})
+                else:
+                    self.chunk(sid, "（等 WorkBuddy 回答超时，任务可能还在后台跑）")
+                    self.reply(rid, {"stopReason": "end_turn"})
+                return
+            self.chunk(sid, ans)
+            _, title = db_row(sess.get("cid"))
+            log("会话 %s 完成：%r（%d 字）" % (sid, (title or "")[:20], len(ans)))
+            self.reply(rid, {"stopReason": "end_turn"})
+        except Exception as e:
+            log("本轮失败：%r" % (e,))
+            try:
+                self.chunk(sid, "（这一轮没办成：%s）" % e)
+            except Exception:
+                pass
+            self.reply(rid, {"stopReason": "end_turn"})
+
+    # ---- 主循环 ----
+    def handle(self, msg):
+        method, rid, p = msg.get("method"), msg.get("id"), (msg.get("params") or {})
+
+        if method == "initialize":
+            self.reply(rid, {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True,
+                                      "promptCapabilities": {"image": False, "audio": False,
+                                                             "embeddedContext": True},
+                                      "sessionCapabilities": {"delete": {}}},
+                "authMethods": [],
+            })
+            return
+        if method == "authenticate":
+            self.reply(rid, {})
+            return
+        if method in ("session/new", "session/load"):
+            sid = p.get("sessionId") or ("wb-mac-%s" % uuid.uuid4().hex[:12])
+            try:
+                self.get_page()
+                known = self.cid_map.get(sid)
+                self.sessions[sid] = {"cid": known, "new_task": not known,
+                                      "cancelled": threading.Event()}
+                if known:
+                    log("会话 %s 恢复对话 %s" % (sid, known[:8]))
+                log("session/%s -> %s" % ("new" if method == "session/new" else "load", sid))
+                self.reply(rid, {"sessionId": sid, "configOptions": self.config_options()})
+            except Exception as e:
+                log("建会话失败：%r" % (e,))
+                self.reply(rid, error={"code": -32603, "message": str(e)[:300]})
+            return
+        if method in ("session/delete", "session/close"):
+            self.sessions.pop(p.get("sessionId"), None)
+            self.reply(rid, {})
+            return
+        if method in ("session/set_config_option", "session/update_config", "session/set_mode"):
+            cid = p.get("configId") or "mode"
+            val = p.get("value")
+            if cid == "mode" and val:
+                self.mode = val
+            elif cid == "model" and val:
+                try:
+                    with self.ui_lock:
+                        ok, cur = self.get_page().set_model(str(val))
+                    log("切换模型 %r -> %s（当前 %r）" % (val, ok, cur))
+                    if cur:
+                        self.model = cur
+                except Exception as e:
+                    log("切换模型失败：%r" % (e,))
+            self.reply(rid, {"configOptions": self.config_options()})
+            return
+        if method == "session/cancel":
+            s = self.sessions.get(p.get("sessionId"))
+            if s:
+                s["cancelled"].set()
+            self.reply(rid, {})
+            return
+        if method == "session/prompt":
+            sid = p.get("sessionId")
+            text = "\n".join(b.get("text") or "" for b in (p.get("prompt") or [])
+                             if isinstance(b, dict) and b.get("type") == "text").strip()
+            s = self.sessions.get(sid)
+            if s:
+                s["cancelled"].clear()
+            if not text:
+                self.reply(rid, {"stopReason": "end_turn"})
+                return
+            threading.Thread(target=self.run_turn, args=(sid, rid, text), daemon=True).start()
+            return
+        if rid is not None:
+            log("未知方法，回空：%s" % method)
+            self.reply(rid, {})
+
+    def serve(self):
+        log("WorkBuddy mac 桥启动，端口 %d（不抢焦点模式）" % PORT)
+        while True:
+            try:
+                raw = sys.stdin.buffer.readline()
+            except Exception:
+                return
+            if not raw:
+                log("stdin EOF，退出")
+                return
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                log("非 JSON：%s" % line[:120])
+                continue
+            try:
+                self.handle(msg)
+            except Exception as e:
+                log("处理消息出错：%r" % (e,))
+                if msg.get("id") is not None:
+                    self.reply(msg["id"], {"stopReason": "end_turn"})
+
+
+def check():
+    ok = ensure_app()
+    print("应用:", "就绪" if ok else "起不来")
+    if not ok:
+        return 2
+    base.set_port(PORT)
+    cdp = base.Cdp()
+    tid = app_page(cdp)
+    page = WBPage(cdp, tid, cdp.call("Target.attachToTarget",
+                                     {"targetId": tid, "flatten": True})["sessionId"])
+    print("页面:", (tid or "")[:8], "| 编辑器:", page.ready(40))
+    print("标题栏:", page.titlebar() or "（空/新任务）")
+    print("会话卡片:", len(page.cards()), "张")
+    print("编辑器可用:", page.focus_editor(), "| 空态:", page.editor_empty())
+    return 0
+
+
+def main(argv):
+    if "--version" in argv or "-v" in argv:
+        print("1.0.0")
+        return 0
+    if "--help" in argv or "-h" in argv:
+        print(__doc__)
+        return 0
+    if "--check" in argv:
+        return check()
+    if "--acp" in argv or "acp" in argv or "--acp-transport" in argv:
+        WBridge().serve()
+        return 0
+    print(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    sys.exit(main(sys.argv[1:]))

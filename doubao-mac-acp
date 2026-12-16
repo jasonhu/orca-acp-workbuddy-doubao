@@ -1,0 +1,15 @@
+#!/bin/bash
+# doubao-mac-acp — 给 Orca 直接拉起的入口。
+#
+# Orca 用 CreateProcess 起这个文件并把 --acp 传进来，stdio 必须直通给 Python，
+# 所以这里用 exec（不要加任何缓冲层，否则 ACP 的 ndjson 会卡住）。
+#
+# 用法：
+#   1) 在 Orca「设置 → Agents → Qoder CLI China → Command」填这个文件的绝对路径
+#   2) 之后新建的 bot 选该 agent，就会启动这座 mac 桥
+#
+# 直接调试：echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | ./doubao-mac-acp --acp
+
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+exec /usr/bin/env python3 "$HERE/doubao_mac_acp.py" "$@"

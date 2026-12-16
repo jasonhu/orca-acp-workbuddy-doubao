@@ -1,0 +1,7 @@
+# 运行态：日志、锁、会话/窗口登记
+*.lock
+*.log
+__pycache__/
+doubao_sessions.json
+doubao_windows.json
+workbuddy_sessions.json
