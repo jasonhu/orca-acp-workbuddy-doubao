@@ -644,6 +644,8 @@ class WBridge:
                     raise RuntimeError("点不到「新建任务」")
                 sess["new_task"] = False
 
+            # 发送前记下已有行 id：这一轮新增的才回吐（发送后再记会吞掉第一步）
+            sess["seen_ids"] = {r.get("id") for r in read_rows(sess.get("cid")) if r.get("id")}
             text = self.build_question(sess, text)
             before = db_ids()
             # 防串轮：记下发送前的记录大小与上一轮答案，完成判定必须"变大且不同"
@@ -789,8 +791,7 @@ class WBridge:
             return
         try:
             self.send_prompt(sid, sess, text)
-            # 发送后记下已有的行 id，只回吐这一轮新增的
-            sess["seen_ids"] = {r.get("id") for r in read_rows(sess.get("cid")) if r.get("id")}
+            # seen_ids 在 send_prompt 里、发送之前就记好了
             done, emitted = self.wait_answer(sid, sess)
             if sess["cancelled"].is_set():
                 self.reply(rid, {"stopReason": "cancelled"})
