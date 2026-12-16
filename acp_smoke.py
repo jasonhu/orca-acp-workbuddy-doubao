@@ -71,9 +71,14 @@ class Client:
                         self.permissions.append({"id": rid, "options": opts})
                     # 默认选第 0 项；可用 WB_SMOKE_PERM_PICK 指定（逗号分隔的序号序列）
                     pick = _next_perm_pick(len(opts))
-                    self._write({"jsonrpc": "2.0", "id": rid,
-                                 "result": {"outcome": {"outcome": "selected",
-                                                        "optionId": str(pick)}}})
+                    chosen = (opts[pick].get("optionId") if opts and 0 <= pick < len(opts) else "")
+                    if not chosen:
+                        self._write({"jsonrpc": "2.0", "id": rid,
+                                     "result": {"outcome": {"outcome": "cancelled"}}})
+                    else:
+                        self._write({"jsonrpc": "2.0", "id": rid,
+                                     "result": {"outcome": {"outcome": "selected",
+                                                            "optionId": chosen}}})
                     continue
                 upd = (msg.get("params") or {}).get("update") or {}
                 if upd.get("sessionUpdate") == "agent_message_chunk":

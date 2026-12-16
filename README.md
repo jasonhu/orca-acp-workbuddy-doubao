@@ -412,6 +412,24 @@ DOUBAO_PROFILE="$HOME/Library/Application Support/Doubao" python3 doubao_mac_acp
 后续轮次不再重复前言（`first` 标记）。如果窗口/对话丢了、只能新开，
 `first` 会被复位，前言会重新发一次——这样新会话仍然知道工作目录在哪。
 
+### 问题框（交互式提问）
+
+Orca 支持把 ACP 的 `session/request_permission` 渲染成**问题**，条件是：
+
+- 方法名 `session/request_permission`；
+- `toolCall.toolCallId` 以 **`interaction_`** 开头；
+- `toolCall.title` 当问题文本，`options[].name` 当选项。
+
+桥里 `Bridge.ask(sid, title, options)` 就是干这个的（另有 `serve()` 里对客户端回复的
+路由）。发 `/ask` 会触发一个演示：连问两题、每题 4 个选项，然后把选择结果回给你。
+
+```
+$ ./acp_smoke.py --bridge workbuddy_mac_acp.py "/ask"
+  [permission] 本轮收到 2 个提问：
+    - options: ['写代码', '查资料', '跑自动化', '都试试']
+    - options: ['速度优先', '严谨优先', '看任务', '无所谓']
+```
+
 ### 断连自愈
 
 WorkBuddy 重启、窗口重载、调试连接被回收时，CDP 的 WebSocket 会断。桥会在取页面时

@@ -564,6 +564,8 @@ class WBridge:
         self.mode = "default"
         self.catalog = []          # [{name, credits}]
         self.cid_map = load_cid_map()
+        self.pending = {}          # 桥 → 客户端 的请求（比如问题框）的等待表
+        self.ask_seq = 0
         self.perm_seq = PERM_ID_BASE
         self.perm_wait = {}        # req_id -> threading.Event，等待 client 回答 permission
         self.perm_ans = {}         # req_id -> 答案 dict（outcome）
@@ -585,6 +587,37 @@ class WBridge:
             self.send({"jsonrpc": "2.0", "id": rid, "error": error})
         else:
             self.send({"jsonrpc": "2.0", "id": rid, "result": result or {}})
+
+    def ask(self, sid, title, options, timeout=600):
+        """向 Orca 弹一个「问题框」。
+
+        Orca 的约定：`session/request_permission` 且 toolCallId 以 `interaction_` 开头，
+        就会渲染成问题（标题 + 选项），回复是 {outcome:{outcome:"selected", optionId}}。
+        返回选中的 optionId；取消/超时返回 None。
+        """
+        self.ask_seq += 1
+        rid = "ask-%d-%d" % (os.getpid(), self.ask_seq)
+        ev = threading.Event()
+        box = []
+        self.pending[rid] = (ev, box)
+        self.send({
+            "jsonrpc": "2.0", "id": rid, "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {"toolCallId": "interaction_" + rid, "title": title,
+                             "kind": "other", "status": "pending"},
+                "options": [{"optionId": oid, "name": name, "kind": "allow_once"}
+                            for oid, name in options],
+            },
+        })
+        if not ev.wait(timeout):
+            self.pending.pop(rid, None)
+            return None
+        msg = box[0]
+        outcome = ((msg.get("result") or {}).get("outcome") or {})
+        if outcome.get("outcome") == "selected":
+            return outcome.get("optionId")
+        return None
 
     def chunk(self, sid, text):
         if text:
@@ -1204,6 +1237,11 @@ class WBridge:
             return
         if method == "session/prompt":
             sid = p.get("sessionId")
+            _t = "\n".join(b.get("text") or "" for b in (p.get("prompt") or [])
+                            if isinstance(b, dict) and b.get("type") == "text").strip()
+            if _t in ("/ask", "#ask", "#askdemo"):
+                threading.Thread(target=self.run_ask_demo, args=(sid, rid), daemon=True).start()
+                return
             text = "\n".join(b.get("text") or "" for b in (p.get("prompt") or [])
                              if isinstance(b, dict) and b.get("type") == "text").strip()
             s = self.sessions.get(sid)
@@ -1217,6 +1255,24 @@ class WBridge:
         if rid is not None:
             log("未知方法，回空：%s" % method)
             self.reply(rid, {})
+
+    def run_ask_demo(self, sid, rid):
+        """发两个问题框（各 4 个选项），把用户的选择回给对方。"""
+        qs = [
+            ("这个 bot 主要用来做什么？",
+             [("A", "写代码"), ("B", "查资料"), ("C", "跑自动化"), ("D", "都试试")]),
+            ("速度和严谨，你更看重哪个？",
+             [("A", "速度优先"), ("B", "严谨优先"), ("C", "看任务"), ("D", "无所谓")]),
+        ]
+        lines = []
+        for title, opts in qs:
+            pick = self.ask(sid, title, opts)
+            name = dict(opts).get(pick) if pick else None
+            lines.append("- %s → %s" % (title, ("%s (%s)" % (name, pick)) if name else "（已取消）"))
+            if not pick:
+                break
+        self.chunk(sid, "你的选择：\n\n" + "\n".join(lines))
+        self.reply(rid, {"stopReason": "end_turn"})
 
     def serve(self):
         log("WorkBuddy mac 桥启动，端口 %d（不抢焦点模式）" % PORT)
@@ -1235,6 +1291,12 @@ class WBridge:
                 msg = json.loads(line)
             except Exception:
                 log("非 JSON：%s" % line[:120])
+                continue
+            # 客户端对我们发起的请求（问题框/权限）的回复
+            if "method" not in msg and msg.get("id") in getattr(self, "pending", {}):
+                ev, box = self.pending.pop(msg["id"])
+                box.append(msg)
+                ev.set()
                 continue
             try:
                 self.handle(msg)
