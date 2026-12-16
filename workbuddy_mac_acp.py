@@ -846,6 +846,13 @@ class WBridge:
             except Exception:
                 pass
             self.reply(rid, {"stopReason": "end_turn"})
+            # 连接类错误且重试无效：直接退出，让 Orca 下次拉起一个新桥进程，
+            # 避免像之前那样一直复用内存里的坏连接。
+            msg = str(e)
+            if "CDP" in msg or "没起来" in msg or "没有页面" in msg:
+                log("连接不可恢复，退出进程（Orca 下次会重新拉起）")
+                time.sleep(0.3)
+                os._exit(1)
 
     # ---- 主循环 ----
     def handle(self, msg):
