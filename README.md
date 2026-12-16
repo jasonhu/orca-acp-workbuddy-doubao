@@ -35,10 +35,10 @@
 ### 2. 放文件、给执行权限
 
 把整个 `macbridge/` 目录放到任意位置（下面以
-`~/orca/workspaces/orca-agent-bridge/crinoid/macbridge` 为例），然后：
+`~/project/orca/orca-acp-workbuddy-doubao` 为例），然后：
 
 ```bash
-cd ~/orca/workspaces/orca-agent-bridge/crinoid/macbridge
+cd ~/project/orca/orca-acp-workbuddy-doubao
 chmod +x doubao-mac-acp workbuddy-mac-acp acp_smoke.py
 ```
 
@@ -86,8 +86,8 @@ Orca 支持按 agent 覆盖启动命令。**建议手工改**，不要用脚本�
 3. 把该 agent 的 **Command** 改成可执行入口的绝对路径：
 
    ```
-   /Users/<你>/orca/workspaces/orca-agent-bridge/crinoid/macbridge/doubao-mac-acp
-   /Users/<你>/orca/workspaces/orca-agent-bridge/crinoid/macbridge/workbuddy-mac-acp
+   /Users/<你>/project/orca/orca-acp-workbuddy-doubao/doubao-mac-acp
+   /Users/<你>/project/orca/orca-acp-workbuddy-doubao/workbuddy-mac-acp
    ```
 
    参数保持 `--acp` 不动。
