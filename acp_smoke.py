@@ -19,6 +19,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BRIDGE = os.environ.get("BRIDGE_PATH") or os.path.join(HERE, "doubao_mac_acp.py")
 PY = sys.executable
 
+# permission 自动回答的序号序列（环境 WB_SMOKE_PERM_PICK="1,0,2"），缺省全选第 0 项。
+_PICK_SEQ = [int(x) for x in os.environ.get("WB_SMOKE_PERM_PICK", "").split(",") if x.strip()]
+_PICK_POS = [0]
+
+def _next_perm_pick(n_opts):
+    """返回下一题要选的选项序号；超出序列则取第 0 项，越界则夹到末项。"""
+    i = _PICK_POS[0]
+    _PICK_POS[0] += 1
+    if i < len(_PICK_SEQ):
+        return min(_PICK_SEQ[i], n_opts - 1) if n_opts else 0
+    return 0
+
 
 class Client:
     def __init__(self):
@@ -30,6 +42,8 @@ class Client:
         self.waits = {}
         self.chunks = []
         self.lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.permissions = []      # 收到的 session/request_permission 记录
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._err, daemon=True).start()
 
@@ -47,6 +61,20 @@ class Client:
             except Exception:
                 continue
             if "method" in msg:
+                method = msg.get("method")
+                # 桥转发来的提问：自动选一个选项回过去，模拟 Orca 用户作答。
+                if method == "session/request_permission" and not os.environ.get("WB_SMOKE_PERM_IGNORE"):
+                    rid = msg.get("id")
+                    params = msg.get("params") or {}
+                    opts = params.get("options") or []
+                    with self.lock:
+                        self.permissions.append({"id": rid, "options": opts})
+                    # 默认选第 0 项；可用 WB_SMOKE_PERM_PICK 指定（逗号分隔的序号序列）
+                    pick = _next_perm_pick(len(opts))
+                    self._write({"jsonrpc": "2.0", "id": rid,
+                                 "result": {"outcome": {"outcome": "selected",
+                                                        "optionId": str(pick)}}})
+                    continue
                 upd = (msg.get("params") or {}).get("update") or {}
                 if upd.get("sessionUpdate") == "agent_message_chunk":
                     text = (upd.get("content") or {}).get("text") or ""
@@ -59,8 +87,9 @@ class Client:
                 ev[0].set()
 
     def _write(self, obj):
-        self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        self.proc.stdin.flush()
+        with self.write_lock:
+            self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
 
     def call(self, method, params, timeout=240):
         self.seq += 1
@@ -185,9 +214,17 @@ def run_single(questions, cancel_after, quiet, model, effort, load_after, timeou
             res = box[0]
         dt = time.time() - t0
         answer = c.take()
+        perms = []
+        with c.lock:
+            perms = list(c.permissions)
+            c.permissions = []
         results.append({"turn": idx + 1, "question": q, "seconds": round(dt, 1),
                         "stopReason": (res.get("result") or {}).get("stopReason"),
-                        "chars": len(answer), "answer": answer})
+                        "chars": len(answer), "answer": answer, "permissions": perms})
+        if perms and not quiet:
+            print("\n  [permission] 本轮收到 %d 个提问：" % len(perms))
+            for pem in perms:
+                print("    - options: %s" % [o.get("name") for o in pem["options"]])
         if not quiet:
             print("\n===== 第 %d 轮（%.1fs，%s）=====" % (idx + 1, dt, results[-1]["stopReason"]))
             print(answer.strip()[:600] if answer.strip() else "（空）")

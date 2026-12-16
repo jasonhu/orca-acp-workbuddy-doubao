@@ -58,6 +58,23 @@ SEL_SEND = 'button[aria-label="发送"]'
 SEL_MD = ".cr-markdown"
 SEL_CARD = ".cb-agent-card"
 
+# AskUserQuestion 确认框（CDP 实测 DOM，WorkBuddy 5.13.1 / Electron 37）：
+#   根容器 ._questionFloating_*（浮层，class 带哈希后缀，用前缀匹配）
+#   标题 ._title_* / 分页 ._pageInfo_*（文本形如 "2/3"）/ 上一题下一题 button[aria-label]
+#   选项文本 span[data-opt-key="q_0-opt-1"]（按 DOM 顺序 = 选项序号），
+#     点击落在父级 [role=button] 的 optionItem 上；单击后前端 120ms 自动翻下一题。
+#   全部跳过 button._skipAllBtn_*[aria-label="全部跳过"]
+# 源码证实：optKey=`${题目id}-opt-${n}`；题目 id 不固定，故点击按序号不按文本/前缀。
+SEL_QUESTION = '[class*="_questionFloating_"]'
+SEL_Q_PAGEINFO = '[class*="_pageInfo_"]'
+SEL_Q_OPTKEY = '[data-opt-key]'          # 选项文本 span，按 DOM 顺序 = 选项序号
+SEL_Q_SKIPALL = '[class*="_skipAllBtn_"]' # 「全部跳过」按钮
+
+# permission 转发开关：默认开；Orca 不支持时可用 WB_MAC_PERM=0 关掉，退回旧行为。
+PERM_ENABLED = os.environ.get("WB_MAC_PERM", "1") not in ("0", "false", "False")
+PERM_TIMEOUT = int(os.environ.get("WB_MAC_PERM_TIMEOUT", "120"))  # 单题等 Orca 回答的秒数
+PERM_ID_BASE = 1_000_000        # 桥发给 client 的请求 id 起点，避开 client 自己的 1,2,3…
+
 UI_LOCK_FILE = os.path.join(HERE, "workbuddy_ui.lock")
 SESSIONS_FILE = os.path.join(HERE, "workbuddy_sessions.json")
 # 实测读到的完整清单（探测 --list-models 时用；运行时仍以界面为准）
@@ -366,6 +383,50 @@ class WBPage(base.Page):
         except Exception:
             return False
 
+    # ---- AskUserQuestion 确认框 ----
+    def question_present(self):
+        """当前是否弹着确认框。"""
+        try:
+            return bool(int(self.js("document.querySelectorAll('%s').length" % SEL_QUESTION) or 0))
+        except Exception:
+            return False
+
+    def question_snapshot(self):
+        """读当前弹框：返回 {page:'1/3', q:题目文本, options:[选项文本...]} 或 None。
+
+        data-opt-key 的 span 按 DOM 顺序渲染（源码 ye.map((t,n)=>...)），
+        第 n 个即第 n 个选项；这里只读文本，点击靠序号，不靠文本匹配。
+        """
+        js = r"""(()=>{const r=document.querySelector('%s');if(!r)return null;
+          const pi=r.querySelector('%s'),ti=r.querySelector('[class*="_title_"]');
+          const opts=[...r.querySelectorAll('%s')].map(s=>(s.innerText||'').trim());
+          return JSON.stringify({page:pi?(pi.innerText||'').trim():'',
+                                 q:ti?(ti.innerText||'').trim():'',options:opts});})()""" % (
+            SEL_QUESTION, SEL_Q_PAGEINFO, SEL_Q_OPTKEY)
+        try:
+            raw = self.js(js)
+            return json.loads(raw) if raw and raw != "null" else None
+        except Exception:
+            return None
+
+    def click_question_option(self, idx):
+        """按选项序号点击（0-based）。点 optionItem 的 [role=button]，不是 span。
+
+        源码：onClick 挂在 optionItem(role=button) 上，data-opt-key 在其子 span。
+        """
+        js = r"""(()=>{const r=document.querySelector('%s');if(!r)return 'no-dialog';
+          const spans=[...r.querySelectorAll('%s')];const s=spans[%d];
+          if(!s)return 'no-opt';const b=s.closest('[role="button"]')||s.parentElement;
+          if(!b)return 'no-btn';b.click();return 'ok';})()""" % (SEL_QUESTION, SEL_Q_OPTKEY, idx)
+        try:
+            return self.js(js) == "ok"
+        except Exception:
+            return False
+
+    def skip_question_all(self):
+        """点「全部跳过」——Orca 不回答/超时时的降级，复现原生「未回答继续」。"""
+        return self.click_js(SEL_Q_SKIPALL)
+
     def switch_to(self, cid, timeout=8):
         """只在当前侧栏清单里找这条会话；找不到就返回 False（调用方会新开）。
 
@@ -503,6 +564,9 @@ class WBridge:
         self.mode = "default"
         self.catalog = []          # [{name, credits}]
         self.cid_map = load_cid_map()
+        self.perm_seq = PERM_ID_BASE
+        self.perm_wait = {}        # req_id -> threading.Event，等待 client 回答 permission
+        self.perm_ans = {}         # req_id -> 答案 dict（outcome）
 
     # ---- 传输 ----
     def send(self, obj):
@@ -580,6 +644,121 @@ class WBridge:
                              "content": {"type": "text", "text": result_text(r)}}],
             },
         })
+
+    # ---- AskUserQuestion：向 client 发权限请求并等回答 ----
+    def ask_permission(self, sid, questions):
+        """把 AskUserQuestion 的每道题转成 ACP session/request_permission 发给 Orca。
+
+        一题一个请求（贴合 WorkBuddy 逐题交互，也贴合标准 ACP 单选语义）。
+        返回 [{option_index, option_text}, ...]；超时/拒绝返回 None 表示降级为「全部跳过」。
+        """
+        if not PERM_ENABLED:
+            return None
+        answers = []
+        for qi, q in enumerate(questions):
+            qtext = q.get("question") or ""
+            options = q.get("options") or []
+            # 构造 permission options：optionId 用序号，name 用选项 label
+            opts = [{"optionId": str(oi), "name": (o.get("label") or ""), "kind": "allow_once"}
+                    for oi, o in enumerate(options)]
+            with self.out_lock:
+                self.perm_seq += 1
+                rid = self.perm_seq
+                ev = threading.Event()
+                self.perm_wait[rid] = ev
+                self.perm_ans.pop(rid, None)
+            self.send({
+                "jsonrpc": "2.0", "id": rid,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {"title": "选择", "name": "AskUserQuestion",
+                                 "rawInput": {"question": qtext,
+                                              "index": qi + 1, "total": len(questions),
+                                              "options": opts}},
+                    "options": opts,
+                },
+            })
+            log("发 permission #%s：%s（%d 选项，等 %ds）"
+                % (rid, qtext[:50], len(opts), PERM_TIMEOUT))
+            got = ev.wait(PERM_TIMEOUT)
+            outcome = self.perm_ans.pop(rid, None)
+            self.perm_wait.pop(rid, None)
+            if not got or not outcome:
+                log("permission #%s 超时/无回答 → 全部跳过" % rid)
+                return None
+            oid = str(outcome.get("optionId") or outcome.get("option") or "")
+            oi = None
+            if oid.isdigit():
+                oi = int(oid)
+            else:
+                # name 兜底：client 回选项文本
+                for oi_o, o in enumerate(options):
+                    if oid == (o.get("label") or ""):
+                        oi = oi_o
+                        break
+            if oi is None or oi < 0 or oi >= len(options):
+                log("permission #%s 回答无法解析（%r）→ 全部跳过" % (rid, outcome))
+                return None
+            answers.append({"index": oi, "text": options[oi].get("label") or ""})
+            log("permission #%s 收到：%d=%s" % (rid, oi, answers[-1]["text"]))
+        return answers
+
+    def handle_question(self, sid, r):
+        """检测到 AskUserQuestion 的 function_call：转发给 Orca → 收到答案 → 点击弹框。
+
+        时序：此刻 WorkBuddy 弹框正停在第 1 题等待（function_call_result 还没写）。
+        先把所有题的答案从 Orca 收齐，再回到页面逐题点——点一题 WorkBuddy 自动翻下一题。
+        """
+        raw = r.get("arguments")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = {}
+        questions = (raw or {}).get("questions") or []
+        if not questions:
+            return
+
+        answers = self.ask_permission(sid, questions)
+        page = self.page
+        if not page:
+            return
+        with self.ui_lock:
+            if answers is None:
+                log("permission 无答案 → 点「全部跳过」")
+                if page.question_present():
+                    page.skip_question_all()
+                return
+            for n, qans in enumerate(answers):
+                idx = qans["index"]
+                # 等弹框出现并稳定；用 pageInfo 确认是第 n+1 题
+                deadline = time.time() + 15
+                snap = None
+                while time.time() < deadline:
+                    if page.question_present():
+                        snap = page.question_snapshot()
+                        info = (snap or {}).get("page", "")
+                        # info 形如 "2/3"；核对当前题号，防止点到残留的上一题
+                        m = re.match(r"(\d+)\s*/\s*(\d+)", info)
+                        if m and int(m.group(1)) == n + 1:
+                            break
+                        if not m:            # 读不到分页就不强校验，按序点
+                            break
+                    time.sleep(0.3)
+                if not snap or not (snap.get("options") or []):
+                    log("第 %d 题弹框没出现，放弃剩余点击" % (n + 1))
+                    return
+                if idx >= len(snap["options"]):
+                    log("第 %d 题选项 %d 越界（共 %d 项），跳过"
+                        % (n + 1, idx, len(snap["options"])))
+                    continue
+                if not page.click_question_option(idx):
+                    log("第 %d 题点选项 %d 失败" % (n + 1, idx))
+                    return
+                log("第 %d/%d 题点了选项 %d=%s"
+                    % (n + 1, len(answers), idx, qans["text"]))
+                time.sleep(0.6)   # 等 120ms 自动翻页 + UI 稳定
 
     # ---- 页面 ----
     def ensure_cdp(self):
@@ -833,6 +1012,11 @@ class WBridge:
                 if t == "function_call":
                     self.tool_call(sid, r)
                     emitted += 1
+                    if PERM_ENABLED and (r.get("name") or "") == "AskUserQuestion":
+                        try:
+                            self.handle_question(sid, r)
+                        except Exception as e:
+                            log("处理 AskUserQuestion 失败：%r" % (e,))
                     continue
                 if t == "function_call_result":
                     self.tool_result(sid, r)
@@ -937,6 +1121,19 @@ class WBridge:
     # ---- 主循环 ----
     def handle(self, msg):
         method, rid, p = msg.get("method"), msg.get("id"), (msg.get("params") or {})
+
+        # client 对 session/request_permission 的回复：无 method，有 id，命中 pending。
+        # outcome 常见形状：{"outcome":"selected","optionId":"0"} 或直接 {"optionId":"0"}。
+        if method is None and rid in self.perm_wait:
+            result = msg.get("result") or {}
+            outcome = result.get("outcome")
+            if not isinstance(outcome, dict):
+                # 兼容 client 把 optionId 直接放 result 里
+                outcome = result if ("optionId" in result or "option" in result) else {}
+            self.perm_ans[rid] = outcome
+            self.perm_wait[rid].set()
+            log("收到 permission #%s 回复：%r" % (rid, outcome))
+            return
 
         if method == "initialize":
             self.reply(rid, {
