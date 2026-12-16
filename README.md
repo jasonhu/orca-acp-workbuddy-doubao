@@ -70,19 +70,28 @@ Orca 支持按 agent 覆盖启动命令。**建议手工改**，不要用脚本�
 2. 选一个**启动参数正好是 `--acp`** 的空闲槽位。已经查过 Orca 1.4.310 内置规格，
    可以直接指定：
 
-   | 桥 | 推荐槽位 | 内置 id | 内置 args |
-   | --- | --- | --- | --- |
-   | 豆包 | Qoder CLI China | `qoder-cn` | `["--acp"]` |
-   | WorkBuddy | **Cline** | `cline` | `["--acp"]` |
+   | 桥 | 推荐槽位 | 内置 id | 启动 args | 模型发现 |
+   | --- | --- | --- | --- | --- |
+   | 豆包 | Qoder CLI China | `qoder-cn` | `["--acp"]` | `命令 --list-models` |
+   | WorkBuddy | **Qwen Code** | `qwen-code` | `["--acp"]` | `命令 --list-models` |
+
+   **为什么不能选 Cline**：Orca 1.4.310 里 `cline` 的模型发现被写死成
+   `modelDiscovery: {kind:"unavailable", reason:"Cline lists its models only inside a session it cannot delete"}`，
+   Orca 根本不会去探测，所以 Cline 永远列不出模型、也就没法选中。这不是桥的问题。
+   同理，`kilo`/`mimo-code` 虽然也是 `kind:"command"`，但它们的探测参数是 `models --verbose`，
+   不是 `--list-models`，也不适配。
 
    两个桥各占一个槽位，不能共用。挑选依据（都来自 Orca 打包的 agent 规格）：
    `qoder-cn` / `cline` / `codebuddy` / `copilot` / `aug` / `qwen-code` 内置就是 `--acp`；
    `gemini` 是 `["--acp","--approval-mode","default"]`（多两个参数，桥能忽略，但不如前几个干净）。
 
    **不要选**：
-   - `kimi`：内置参数是 `acp`（没有横线）。桥已经兼容这种写法，但它的模型发现方式
-     和 `cline` 不同，不如用推荐槽位稳；
+   - `cline`：模型发现是 `kind:"unavailable"`，永远空的；
+   - `kimi`：模型发现方式不同，且启动参数是 `acp`（桥能兼容，但不建议）；
    - `dsh` / `kiro`：带 `ignoreAgentCommandSetting`，改了 Command 也不生效。
+
+   > Orca 探测模型的方式是执行 `命令 --list-models` 并解析「名称 (id)」格式的输出，
+   > 所以两座桥都实现了这个参数（id 用 slug，切模型时再映射回显示名）。
 3. 把该 agent 的 **Command** 改成可执行入口的绝对路径：
 
    ```

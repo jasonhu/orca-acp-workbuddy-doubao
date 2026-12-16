@@ -72,6 +72,25 @@ QUIET_SECONDS = float(os.environ.get("MAC_QUIET_SECONDS", "2.5"))
 LAUNCH_WAIT = int(os.environ.get("MAC_LAUNCH_WAIT", "40"))
 
 
+# Orca 用 `命令 --list-models` 探测模型（kind=command），输出格式是「名称 (id)」，
+# id 不能带空格。所以这里统一用 slug 做 id，切模型时再映射回显示名。
+def model_slug(name):
+    s = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "-", (name or "").strip().lower()).strip("-")
+    return s or "model"
+
+
+def slug_to_name(models, mid):
+    for m in models:
+        if m == mid or model_slug(m) == mid:
+            return m
+    return mid
+
+
+def print_models(models):
+    for m in models:
+        print("%s (%s)" % (m, model_slug(m)))
+
+
 # ------------------------------------------------------------------ 基础工具
 def log(msg):
     line = "%s pid=%d %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), msg)
@@ -888,12 +907,12 @@ class Bridge:
             page = s.page if s else None
             try:
                 if page and val and cid == "model":
-                    ok, why = page.set_model(str(val))
+                    ok, why = page.set_model(slug_to_name(FALLBACK_MODELS, str(val)))
                     log("切换模型 %r -> %s（%s）" % (val, ok, why or "ok"))
                     if not ok:
                         self.chunk(p.get("sessionId") or "", "（模型没切换：%s）" % why)
                 elif page and val and cid == "effort":
-                    ok, why = page.set_effort(str(val))
+                    ok, why = page.set_effort(slug_to_name(FALLBACK_EFFORTS, str(val)))
                     log("切换强度 %r -> %s（%s）" % (val, ok, why or "ok"))
                     if not ok:
                         self.chunk(p.get("sessionId") or "", "（强度没切换：%s）" % why)
@@ -986,6 +1005,9 @@ def main(argv):
         return 0
     if "--help" in argv or "-h" in argv:
         print(__doc__)
+        return 0
+    if "--list-models" in argv:
+        print_models(FALLBACK_MODELS)
         return 0
     if "--check" in argv:
         return check()

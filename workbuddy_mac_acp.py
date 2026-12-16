@@ -55,8 +55,36 @@ SEL_CARD = ".cb-agent-card"
 
 UI_LOCK_FILE = os.path.join(HERE, "workbuddy_ui.lock")
 SESSIONS_FILE = os.path.join(HERE, "workbuddy_sessions.json")
+# 实测读到的完整清单（探测 --list-models 时用；运行时仍以界面为准）
+FALLBACK_MODELS = [
+    "快速", "均衡", "极致", "Hy4", "Hy4 flash",
+    "MiniMax-M4", "MiniMax-M4-Highspeed", "DeepSeek-V4.1-Flash",
+    "GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5.3-FlashX", "GLM-5.2",
+    "Space-Bunny", "MiniMax-M3.1-Flash", "MiniMax-M3",
+    "Kimi-K3.1-Pro-Highspeed", "Kimi-K3.1-Pro", "Kimi-K3", "Kimi-K2.8-Preview",
+    "DeepSeek-V4-Pro", "Step-5", "Xiaomi MiMo-V2.6-Pro",
+    "deepseek-v4.1-flash", "deepseek-v4-pro",
+]
+
 TIMEOUT = int(os.environ.get("WB_MAC_TIMEOUT", "600"))
 POLL = float(os.environ.get("WB_MAC_POLL", "1.5"))
+
+
+def model_slug(name):
+    s = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "-", (name or "").strip().lower()).strip("-")
+    return s or "model"
+
+
+def slug_to_name(models, mid):
+    for m in models:
+        if m == mid or model_slug(m) == mid:
+            return m
+    return mid
+
+
+def print_models(models):
+    for m in models:
+        print("%s (%s)" % (m, model_slug(m)))
 
 
 def log(msg):
@@ -470,8 +498,8 @@ class WBridge:
              "options": [{"value": "default", "name": "每次询问"},
                          {"value": "fullAccess", "name": "完全访问"}]},
             {"id": "model", "name": "模型", "type": "select", "category": "model",
-             "currentValue": cur,
-             "options": [{"value": m, "name": m} for m in models]},
+             "currentValue": model_slug(cur),
+             "options": [{"value": model_slug(m), "name": m} for m in models]},
         ]
 
     # ---- 发送（占界面，尽量短）----
@@ -651,8 +679,9 @@ class WBridge:
                 self.mode = val
             elif cid == "model" and val:
                 try:
+                    names = [m["name"] for m in self.catalog] or FALLBACK_MODELS
                     with self.ui_lock:
-                        ok, cur = self.get_page().set_model(str(val))
+                        ok, cur = self.get_page().set_model(slug_to_name(names, str(val)))
                     log("切换模型 %r -> %s（当前 %r）" % (val, ok, cur))
                     if cur:
                         self.model = cur
@@ -731,6 +760,9 @@ def main(argv):
         return 0
     if "--help" in argv or "-h" in argv:
         print(__doc__)
+        return 0
+    if "--list-models" in argv:
+        print_models(FALLBACK_MODELS)
         return 0
     if "--check" in argv:
         return check()
