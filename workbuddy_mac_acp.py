@@ -761,7 +761,7 @@ def main(argv):
     if "--help" in argv or "-h" in argv:
         print(__doc__)
         return 0
-    if "--list-models" in argv:
+    if "--list-models" in argv or "models" in argv:
         print_models(FALLBACK_MODELS)
         return 0
     if "--check" in argv:
