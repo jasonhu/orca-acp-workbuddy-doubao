@@ -43,6 +43,7 @@ APP = "/Applications/WorkBuddy.app/Contents/MacOS/Electron"
 DATA = os.path.expanduser("~/.workbuddy")
 DB = os.path.join(DATA, "workbuddy.db")
 PROJECTS = os.path.join(DATA, "projects")
+SHOW_REASONING = os.environ.get("WB_SHOW_REASONING") == "1"
 
 SEL_NEW = 'button[aria-label="新建任务"]'
 SEL_EDITOR = '[contenteditable="true"]'
@@ -165,6 +166,56 @@ def transcript_answer(cid):
         c = d.get("content") or []
         blocks = c if isinstance(c, list) else (json.loads(c) if isinstance(c, str) else [])
         return "".join(b.get("text", "") for b in blocks if isinstance(b, dict)).strip()
+    return ""
+
+
+def read_rows(cid):
+    """读原始 transcript 行（dict），用于按步骤流式回吐。"""
+    f = transcript_file(cid)
+    if not f:
+        return []
+    rows = []
+    try:
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    pass
+    except OSError:
+        return []
+    return rows
+
+
+def row_text(r):
+    """assistant 消息的正文（没有就返回空）。"""
+    if r.get("type") != "message" or r.get("role") != "assistant":
+        return ""
+    c = r.get("content")
+    if isinstance(c, list):
+        return "".join(b.get("text", "") for b in c if isinstance(b, dict)).strip()
+    return str(c or "").strip()
+
+
+def row_step_line(r):
+    """把工具调用/结果压成一行，让 Orca 里能看出这一步在干什么。"""
+    t = r.get("type")
+    if t == "function_call":
+        pd = r.get("providerData") or {}
+        name = r.get("name") or pd.get("toolName") or ""
+        what = str(pd.get("argumentsDisplayText") or "").strip().replace("\n", " ")
+        line = ("%s %s" % (name, what)).strip() or "调用工具"
+        return "⚙️ " + line[:180]
+    if t == "function_call_result":
+        name = r.get("name") or "结果"
+        out = r.get("output")
+        text = (out.get("text") if isinstance(out, dict) else str(out)) or ""
+        text = text.replace("\r", "")
+        first = next((x.strip() for x in text.split("\n") if x.strip()), "")
+        return "↳ %s：%s" % (name, first[:180])
     return ""
 
 
@@ -596,8 +647,6 @@ class WBridge:
             text = self.build_question(sess, text)
             before = db_ids()
             # 防串轮：记下发送前的记录大小与上一轮答案，完成判定必须"变大且不同"
-            sess["baseline_size"] = os.path.getsize(transcript_file(sess.get("cid")))                 if sess.get("cid") and transcript_file(sess.get("cid")) else 0
-            sess["prev_answer"] = transcript_answer(sess.get("cid")) if sess.get("cid") else ""
             page.clear_draft()
             if not page.focus_editor():
                 raise RuntimeError("聚焦不到输入框")
@@ -638,11 +687,17 @@ class WBridge:
 
     # ---- 等答案（不碰界面）----
     def wait_answer(self, sid, sess):
+        """按 transcript 的行逐条回吐。
+
+        实测一轮里是 reasoning → function_call → function_call_result → assistant 文本
+        反复多轮，最后 acp-terminal-state 收尾。只取最后一条 assistant 就只剩结尾了。
+        """
         cid = sess.get("cid")
         if not cid:
             raise RuntimeError("没有认领到 WorkBuddy 会话，拿不到答案")
+        seen = set(sess.get("seen_ids") or ())
+        emitted = 0
         t0 = time.time()
-        last_sent = 0
         last_size, last_change = 0, time.time()
         while time.time() - t0 < TIMEOUT:
             if sess["cancelled"].is_set():
@@ -651,28 +706,47 @@ class WBridge:
                         self.page and self.page.stop_js()
                 except Exception:
                     pass
-                return None
-            st, _ = db_row(cid)
-            f = transcript_file(cid)
-            size = os.path.getsize(f) if f and os.path.exists(f) else 0
-            if st == "completed" and size > int(sess.get("baseline_size") or 0):
-                ans = transcript_answer(cid)
-                if ans and ans != (sess.get("prev_answer") or ""):
-                    sess["prev_answer"] = ans
-                    return ans
-            # 进度：用记录文件的变化做个心跳（不打扰界面）
+                sess["seen_ids"] = seen
+                return None, emitted
+            rows = read_rows(cid)
+            finished = False
+            for r in rows:
+                rid = r.get("id")
+                if not rid or rid in seen:
+                    continue
+                seen.add(rid)
+                txt = row_text(r)
+                if txt:
+                    self.chunk(sid, txt + "\n\n")
+                    emitted += 1
+                    continue
+                if SHOW_REASONING and r.get("type") == "reasoning":
+                    rc = str(r.get("rawContent") or r.get("content") or "").strip()
+                    if rc:
+                        self.chunk(sid, "\n> 🧠 %s\n\n" % rc.replace("\n", " ")[:500])
+                        emitted += 1
+                        continue
+                line = row_step_line(r)
+                if line:
+                    self.chunk(sid, "\n> %s\n\n" % line)
+                    emitted += 1
+                    continue
+                if r.get("type") == "acp-terminal-state":
+                    finished = True
+            sess["seen_ids"] = seen
+            if finished:
+                log("会话 %s 完成（%d 个步骤块）" % (sid, emitted))
+                return True, emitted
+
             f = transcript_file(cid)
             if f:
                 try:
                     sz = os.path.getsize(f)
                     if sz != last_size:
                         last_size, last_change = sz, time.time()
-                    if sz > last_sent + 4000:
-                        last_sent = sz
-                        log("会话 %s 后台生成中（记录 %d 字节）" % (sid, sz))
                 except OSError:
                     pass
-            # 看门狗：状态还是 working、记录 4 分钟没长 → 当作卡住，按停并报错
+            st, _ = db_row(cid)
             if st == "working" and time.time() - last_change > 240:
                 log("会话 %s 疑似卡住（4 分钟无产出），按停" % sid)
                 try:
@@ -681,9 +755,32 @@ class WBridge:
                         self.page and self.page.stop_js()
                 except Exception:
                     pass
-                return "（WorkBuddy 这一轮卡住了：四分钟没有产出，已按停。请重试。）"
-            time.sleep(POLL)
-        return None
+                return False, emitted
+            time.sleep(1.0)
+        return False, emitted
+
+    def wait_dom(self, sess, timeout=90):
+        """transcript 没写出东西时的兜底：读界面上最后一块正文，等它稳定。"""
+        page = self.page
+        if not page:
+            return ""
+        last, stable, t0 = None, None, time.time()
+        while time.time() - t0 < timeout:
+            try:
+                md, _plain = page.convert_md(SEL_MD)
+            except Exception:
+                time.sleep(0.7)
+                continue
+            if md:
+                if md == last:
+                    if stable is None:
+                        stable = time.time()
+                    elif time.time() - stable >= 2.5:
+                        return md
+                else:
+                    last, stable = md, None
+            time.sleep(0.7)
+        return last or ""
 
     def run_turn(self, sid, rid, text):
         sess = self.sessions.get(sid)
@@ -692,17 +789,17 @@ class WBridge:
             return
         try:
             self.send_prompt(sid, sess, text)
-            ans = self.wait_answer(sid, sess)
-            if ans is None:
-                if sess["cancelled"].is_set():
-                    self.reply(rid, {"stopReason": "cancelled"})
-                else:
-                    self.chunk(sid, "（等 WorkBuddy 回答超时，任务可能还在后台跑）")
-                    self.reply(rid, {"stopReason": "end_turn"})
+            # 发送后记下已有的行 id，只回吐这一轮新增的
+            sess["seen_ids"] = {r.get("id") for r in read_rows(sess.get("cid")) if r.get("id")}
+            done, emitted = self.wait_answer(sid, sess)
+            if sess["cancelled"].is_set():
+                self.reply(rid, {"stopReason": "cancelled"})
                 return
-            self.chunk(sid, ans)
-            _, title = db_row(sess.get("cid"))
-            log("会话 %s 完成：%r（%d 字）" % (sid, (title or "")[:20], len(ans)))
+            if emitted == 0:
+                log("会话 %s transcript 无新内容，回退 DOM" % sid)
+                ans = self.wait_dom(sess)
+                if ans:
+                    self.chunk(sid, ans)
             self.reply(rid, {"stopReason": "end_turn"})
         except Exception as e:
             log("本轮失败：%r" % (e,))

@@ -412,6 +412,25 @@ DOUBAO_PROFILE="$HOME/Library/Application Support/Doubao" python3 doubao_mac_acp
 后续轮次不再重复前言（`first` 标记）。如果窗口/对话丢了、只能新开，
 `first` 会被复位，前言会重新发一次——这样新会话仍然知道工作目录在哪。
 
+### WorkBuddy 按步骤回吐
+
+一轮里 transcript 会按顺序写出 `reasoning → function_call → function_call_result →
+assistant 文本`，最后是 `acp-terminal-state`。桥按行增量读取，**每一条都单独发一个
+`agent_message_chunk`**：
+
+```
+第一步：我先确认工作目录…          ← assistant 文本
+> ⚙️ Bash cd … && pwd              ← 工具调用
+> ↳ Bash：Stdout: /Users/…         ← 工具结果
+第二步：我接着列出目录…            ← assistant 文本
+> ⚙️ Bash cd … && ls
+> ↳ Bash：Stdout: README.md …
+总结：…                            ← 最终回答
+```
+
+去重靠每行的 `id`（文件可能被重写，不能只靠行号）。`WB_SHOW_REASONING=1` 可以额外
+把 reasoning 也回吐（默认关，避免太吵）。
+
 WorkBuddy 找旧会话的规则：**只在当前侧栏清单里找**，找不到就新开一条，
 并在回复里说明「原对话在侧栏里找不到了，已新开一个」（不做「查看更多/搜索」）。
 
