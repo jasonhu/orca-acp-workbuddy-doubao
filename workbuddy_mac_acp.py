@@ -290,19 +290,20 @@ class WBPage(base.Page):
         except Exception:
             return False
 
-    def switch_to(self, cid, timeout=15):
-        """切到指定会话，并等标题栏确认。"""
+    def switch_to(self, cid, timeout=8):
+        """只在当前侧栏清单里找这条会话；找不到就返回 False（调用方会新开）。
+
+        按约定：当前清单里没有就算找不到，不做「查看更多 / 滚动 / 搜索」。
+        """
         end = time.time() + timeout
         while time.time() < end:
             ok = self.js("""(()=>{const c=document.querySelector('[data-conversation-id="%s"]');
               if(!c)return 'no';c.click();return 'ok';})()""" % cid) == "ok"
             if ok:
-                time.sleep(1.2)
-                if self.selected_cid() == cid:
-                    return True
-                time.sleep(1.0)
-                if self.selected_cid() == cid:
-                    return True
+                for _ in range(5):
+                    time.sleep(0.4)
+                    if self.selected_cid() == cid:
+                        return True
             time.sleep(0.5)
         return False
 
@@ -462,9 +463,47 @@ class WBridge:
                 raise RuntimeError("WorkBuddy 没起来（端口 %d）" % PORT)
             base.set_port(PORT)
             cdp = base.Cdp()
-            tid = app_page(cdp)
+            # 逐个页面试：WorkBuddy 会额外开「搜索浮层」等同源页面，
+            # 只看 URL 或只查一次 DOM 都会选错，所以这里要求「真的能就绪」。
+            tid = None
+            chosen = None
+            for t in cdp.call("Target.getTargets").get("targetInfos", []):
+                if t.get("type") != "page":
+                    continue
+                try:
+                    att = cdp.call("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True})
+                    probe = Page(cdp, t["targetId"], att["sessionId"])
+                    if probe.ready(6):
+                        tid, chosen = t["targetId"], probe
+                        break
+                except Exception:
+                    continue
+            if chosen is not None:
+                self.page = chosen
+                return chosen
             if not tid:
-                raise RuntimeError("WorkBuddy 里没有页面")
+                tid = app_page(cdp)
+            if not tid:
+                # 端口在、但没有窗口（比如用户把窗口关了）：重启应用让它自己开一个
+                log("WorkBuddy 没有可用窗口，重启应用")
+                import subprocess as _sp
+                _sp.run(["/usr/bin/pkill", "-9", "-f", APP], capture_output=True)
+                time.sleep(2)
+                for name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"):
+                    try:
+                        os.unlink(os.path.join(DATA, "app", name))
+                    except OSError:
+                        pass
+                if not ensure_app():
+                    raise RuntimeError("WorkBuddy 重启失败")
+                try:
+                    cdp.close()
+                except Exception:
+                    pass
+                cdp = base.Cdp()
+                tid = app_page(cdp)
+                if not tid:
+                    raise RuntimeError("WorkBuddy 重启后仍然没有页面")
             page = WBPage(cdp, tid, cdp.call("Target.attachToTarget",
                                              {"targetId": tid, "flatten": True})["sessionId"])
             if not page.ready(60):
@@ -538,7 +577,17 @@ class WBridge:
             # 切到本会话的对话
             if sess.get("cid"):
                 if not page.switch_to(sess["cid"]):
-                    raise RuntimeError("切不到这条会话（卡片没找到）")
+                    log("会话 %s 的对话 %s 找不到，改开新任务" % (sid, str(sess["cid"])[:8]))
+                    sess["cid"] = None
+                    sess["first"] = True
+                    self.cid_map.pop(sid, None)
+                    try:
+                        save_cid_map(self.cid_map)
+                    except Exception:
+                        pass
+                    if not page.new_task():
+                        raise RuntimeError("旧对话找不到，新任务也开不了")
+                    self.chunk(sid, "（原对话在侧栏里找不到了，已新开一个）")
             elif sess.get("new_task"):
                 if not page.new_task():
                     raise RuntimeError("点不到「新建任务」")
@@ -562,6 +611,10 @@ class WBridge:
 
             if not page.send_js():
                 raise RuntimeError("点不到发送键")
+
+            sess["first"] = False          # 前言只发首轮
+            log("会话 %s 已发送（%d 字，工作目录 %s）"
+                % (sid, len(text), sess.get("cwd") or "-"))
 
             # 认领会话：新任务会新建会话；老会话状态变 working
             deadline = time.time() + 20
@@ -698,7 +751,13 @@ class WBridge:
                 self.reply(rid, error={"code": -32603, "message": str(e)[:300]})
             return
         if method in ("session/delete", "session/close"):
-            self.sessions.pop(p.get("sessionId"), None)
+            sid = p.get("sessionId")
+            s = self.sessions.pop(sid, None)
+            # 注意：WorkBuddy 是「单窗口共享」，这里不能关窗口——关了之后没有可用页面，
+            # 下一个会话再进来就得重建整个应用。保留窗口给后续会话复用。
+            if sid:
+                self.cid_map.pop(sid, None)
+                save_cid_map(self.cid_map)
             self.reply(rid, {})
             return
         if method in ("session/set_config_option", "session/update_config", "session/set_mode"):

@@ -649,13 +649,17 @@ class Bridge:
             raise RuntimeError("新窗口里没加载出输入框（浏览器可能没起来）")
         # 有记录就导航回原对话，保住上下文
         expected = rec.get("url")
+        restored = False
         if expected:
             try:
                 cdp.call("Page.navigate", {"url": expected}, session_id=page.session_id, timeout=30)
-                page.ready(30)
+                restored = page.ready(30)
                 log("会话 %s 新窗口已导航回原对话 %s" % (s.sid, _norm_url(expected).split("/chat/")[-1][:16]))
             except Exception as e:
                 log("导航回原对话失败：%r" % (e,))
+        if not restored:
+            # 上下文没了，下一轮要把工作目录重新告诉它
+            s.first = True
         s.page = page
         self.win_map[s.sid] = {"targetId": tid, "url": expected or ""}
         _save_win_map(self.win_map)

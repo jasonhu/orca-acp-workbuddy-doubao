@@ -120,7 +120,7 @@ def apply_config(c, sid, cfg, val, quiet):
     return ok, cur
 
 
-def run_single(questions, cancel_after, quiet, model, effort, load_after, timeout):
+def run_single(questions, cancel_after, quiet, model, effort, load_after, timeout, cleanup=True):
     c = Client()
     results = []
     init = c.call("initialize", {"protocolVersion": 1,
@@ -186,6 +186,13 @@ def run_single(questions, cancel_after, quiet, model, effort, load_after, timeou
         if not quiet:
             print("\n===== 第 %d 轮（%.1fs，%s）=====" % (idx + 1, dt, results[-1]["stopReason"]))
             print(answer.strip()[:600] if answer.strip() else "（空）")
+    # 收尾：通过 ACP 让桥关掉自己那个窗口（冒烟会开一堆窗口，不关会越积越多）
+    if cleanup:
+        try:
+            c.call("session/delete", {"sessionId": sid}, timeout=20)
+        except Exception as e:
+            if not quiet:
+                print("  （关窗口失败：%r）" % (e,))
     c.close()
     return results, cfg_ok
 
@@ -232,10 +239,11 @@ def main(argv):
     load_after = _pop(argv, "--load", int)
     parallel = _pop(argv, "--parallel", int, 1)
     timeout = _pop(argv, "--timeout", int, 300)
+    keep_windows = "--keep-windows" in argv
     allow_empty = "--allow-empty" in argv
     allow_cfg_fail = "--allow-config-fail" in argv
     quiet = "--json" in argv
-    argv = [a for a in argv if a not in ("--json", "--allow-empty", "--allow-config-fail")]
+    argv = [a for a in argv if a not in ("--json", "--allow-empty", "--allow-config-fail", "--keep-windows")]
     questions = [a for a in argv if not a.startswith("-")] or ["1+1 等于几？只回答数字。"]
 
     if parallel and parallel > 1:
@@ -245,7 +253,8 @@ def main(argv):
             print(json.dumps(results, ensure_ascii=False))
         return 0 if ok else 3
 
-    results, cfg_ok = run_single(questions, cancel_after, quiet, model, effort, load_after, timeout)
+    results, cfg_ok = run_single(questions, cancel_after, quiet, model, effort, load_after, timeout,
+                                 cleanup=not keep_windows)
     if quiet:
         print(json.dumps(results, ensure_ascii=False))
     cancelled = any((r.get("stopReason") or "") == "cancelled" for r in results)
