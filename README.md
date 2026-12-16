@@ -121,6 +121,9 @@ bot 本身可以改名，但灰色的类型行不会变；要连类型名一起�
 ./smoke.sh workbuddy    # 只跑 WorkBuddy
 ```
 
+每个用例结束会通过 ACP 发 `session/delete`，让桥把自己那个窗口关掉——否则跑一轮
+冒烟会留下十几个豆包窗口。想保留窗口加 `--keep-windows`。
+
 每个用例打印 ✅/❌ 和耗时，失败会附上最后几行输出；全过退出码 0。实测：
 
 ```
@@ -142,6 +145,7 @@ WorkBuddy 7/7 通过（自检、单轮、两轮上下文、切模型、load 恢�
 | `--json` | 只输出 JSON 结果 |
 | `--allow-empty` | 答案为空也算通过（取消类用例） |
 | `--allow-config-fail` | 配置切换未生效也算通过（测「付费模型被拦截」） |
+| `--keep-windows` | 用例结束后**不**关窗口（默认会发 `session/delete` 让桥关窗） |
 
 例子：
 
@@ -405,7 +409,11 @@ DOUBAO_PROFILE="$HOME/Library/Application Support/Doubao" python3 doubao_mac_acp
 原因：豆包默认在 `~/Doubao/chats/<日期>/new-chat-N`、WorkBuddy 默认在
 `~/WorkBuddy/<时间戳>` 干活，不说清楚它就读不到你仓库里的文件；而且即使说了，
 它执行 `pwd` 之类命令时仍可能用默认 shell 目录，所以最后那句「先 cd」是必需的。
-后续轮次不再重复前言（`first` 标记）。
+后续轮次不再重复前言（`first` 标记）。如果窗口/对话丢了、只能新开，
+`first` 会被复位，前言会重新发一次——这样新会话仍然知道工作目录在哪。
+
+WorkBuddy 找旧会话的规则：**只在当前侧栏清单里找**，找不到就新开一条，
+并在回复里说明「原对话在侧栏里找不到了，已新开一个」（不做「查看更多/搜索」）。
 
 ### 关键机制（都踩过坑）
 
