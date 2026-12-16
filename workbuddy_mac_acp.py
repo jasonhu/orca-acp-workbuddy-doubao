@@ -13,7 +13,12 @@
   5. **取答案**：读 `~/.workbuddy/projects/*/<cid>.jsonl` 里最后一条
      `type=message, role=assistant` 的 `content[].text`（Markdown 原文）。
      所以切走之后照样能拿到，不需要把界面切回去。
-  6. 没有逐字流式：transcript 是回合级写入，整段回给 Orca。
+  6. 没有逐字流式：transcript 是回合级写入，正文整段回给 Orca。
+  7. **语义事件**：逐行读 transcript 的 reasoning / function_call /
+     function_call_result，分别发 agent_thought_chunk / tool_call /
+     tool_call_update，让 Orca 把思考与工具调用折叠进统一区域（对齐原生
+     agent 的显示）；正文 message/assistant 仍走 agent_message_chunk，不重复。
+     靠 seen_ids 逐行去重，多轮/并发不重放。
 
 用法：
     python3 workbuddy_mac_acp.py --check
@@ -43,7 +48,6 @@ APP = "/Applications/WorkBuddy.app/Contents/MacOS/Electron"
 DATA = os.path.expanduser("~/.workbuddy")
 DB = os.path.join(DATA, "workbuddy.db")
 PROJECTS = os.path.join(DATA, "projects")
-SHOW_REASONING = os.environ.get("WB_SHOW_REASONING") == "1"
 
 SEL_NEW = 'button[aria-label="新建任务"]'
 SEL_EDITOR = '[contenteditable="true"]'
@@ -200,23 +204,44 @@ def row_text(r):
     return str(c or "").strip()
 
 
-def row_step_line(r):
-    """把工具调用/结果压成一行，让 Orca 里能看出这一步在干什么。"""
-    t = r.get("type")
-    if t == "function_call":
-        pd = r.get("providerData") or {}
-        name = r.get("name") or pd.get("toolName") or ""
-        what = str(pd.get("argumentsDisplayText") or "").strip().replace("\n", " ")
-        line = ("%s %s" % (name, what)).strip() or "调用工具"
-        return "⚙️ " + line[:180]
-    if t == "function_call_result":
-        name = r.get("name") or "结果"
-        out = r.get("output")
-        text = (out.get("text") if isinstance(out, dict) else str(out)) or ""
-        text = text.replace("\r", "")
-        first = next((x.strip() for x in text.split("\n") if x.strip()), "")
-        return "↳ %s：%s" % (name, first[:180])
-    return ""
+# ---- 语义事件辅助：把 reasoning/tool 记录翻成 ACP 语义事件 ----
+_KIND_BY_NAME = [
+    (("bash", "shell", "execute", "terminal", "run"), "execute"),
+    (("read", "cat", "view", "get", "open"), "read"),
+    (("write", "edit", "patch", "replace", "modify"), "edit"),
+    (("grep", "glob", "search", "find", "list"), "search"),
+    (("webfetch", "websearch", "fetch", "http", "browse"), "fetch"),
+    (("delete", "remove", "rm"), "delete"),
+    (("move", "rename", "mv"), "move"),
+    (("think", "plan"), "think"),
+]
+
+
+def infer_kind(name):
+    n = (name or "").lower()
+    for keys, kind in _KIND_BY_NAME:
+        if any(k in n for k in keys):
+            return kind
+    return "other"
+
+
+def reasoning_text(r):
+    """reasoning 记录的思考正文：rawContent / content 两处都找。"""
+    out = []
+    for key in ("rawContent", "content"):
+        for b in (r.get(key) or []):
+            if isinstance(b, dict) and b.get("type") in ("reasoning_text", "text", "output_text"):
+                t = b.get("text")
+                if t:
+                    out.append(t)
+    return "".join(out).strip()
+
+
+def result_text(r):
+    out = r.get("output")
+    if isinstance(out, dict):
+        return (out.get("text") or "").strip()
+    return str(out).strip() if out else ""
 
 
 # ------------------------------------------------------------------ 应用
@@ -505,6 +530,57 @@ class WBridge:
                            "content": {"type": "text", "text": text}},
             })
 
+    # ---- ACP 语义事件：思考 / 工具调用（对应 Orca 的折叠区）----
+    def thought(self, sid, text):
+        """内部思考 → agent_thought_chunk，Orca 折叠进「思考」区。"""
+        if not text:
+            return
+        self.notify("session/update", {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_thought_chunk",
+                       "content": {"type": "text", "text": text}},
+        })
+
+    def tool_call(self, sid, r):
+        """function_call → tool_call（in_progress）。"""
+        cid = r.get("callId") or uuid.uuid4().hex[:12]
+        name = r.get("name") or "tool"
+        raw = r.get("arguments")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                pass
+        self.notify("session/update", {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": cid,
+                "title": name,
+                "name": name,
+                "kind": infer_kind(name),
+                "status": "in_progress",
+                "rawInput": raw,
+            },
+        })
+
+    def tool_result(self, sid, r):
+        """function_call_result → tool_call_update（completed / failed）。"""
+        cid = r.get("callId")
+        if not cid:
+            return
+        status = "completed" if r.get("status") == "completed" else "failed"
+        self.notify("session/update", {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": cid,
+                "status": status,
+                "content": [{"type": "content",
+                             "content": {"type": "text", "text": result_text(r)}}],
+            },
+        })
+
     # ---- 页面 ----
     def ensure_cdp(self):
         """拿到一条活着的 CDP 连接；页面/连接失效就重连。"""
@@ -742,27 +818,31 @@ class WBridge:
                 if not rid or rid in seen:
                     continue
                 seen.add(rid)
+                t = r.get("type")
+                # 正文仍走 agent_message_chunk（Orca 正文区）
                 txt = row_text(r)
                 if txt:
                     self.chunk(sid, txt + "\n\n")
                     emitted += 1
                     continue
-                if SHOW_REASONING and r.get("type") == "reasoning":
-                    rc = str(r.get("rawContent") or r.get("content") or "").strip()
-                    if rc:
-                        self.chunk(sid, "\n> 🧠 %s\n\n" % rc.replace("\n", " ")[:500])
-                        emitted += 1
-                        continue
-                line = row_step_line(r)
-                if line:
-                    self.chunk(sid, "\n> %s\n\n" % line)
+                # 思考 / 工具调用 → ACP 语义事件（Orca 折叠区）
+                if t == "reasoning":
+                    self.thought(sid, reasoning_text(r))
                     emitted += 1
                     continue
-                if r.get("type") == "acp-terminal-state":
+                if t == "function_call":
+                    self.tool_call(sid, r)
+                    emitted += 1
+                    continue
+                if t == "function_call_result":
+                    self.tool_result(sid, r)
+                    emitted += 1
+                    continue
+                if t == "acp-terminal-state":
                     finished = True
             sess["seen_ids"] = seen
             if finished:
-                log("会话 %s 完成（%d 个步骤块）" % (sid, emitted))
+                log("会话 %s 完成（%d 个语义事件）" % (sid, emitted))
                 return True, emitted
 
             f = transcript_file(cid)
