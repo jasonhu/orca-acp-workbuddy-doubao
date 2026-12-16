@@ -569,6 +569,8 @@ class WBridge:
         self.perm_seq = PERM_ID_BASE
         self.perm_wait = {}        # req_id -> threading.Event，等待 client 回答 permission
         self.perm_ans = {}         # req_id -> 答案 dict（outcome）
+        self.elicit_wait = {}      # req_id -> Event，等待 client 回答 elicitation/create（AskUserQuestion 用）
+        self.elicit_ans = {}       # req_id -> 原始回复 msg（含 result / error）
 
     # ---- 传输 ----
     def send(self, obj):
@@ -678,63 +680,72 @@ class WBridge:
             },
         })
 
-    # ---- AskUserQuestion：向 client 发权限请求并等回答 ----
+    # ---- AskUserQuestion：向 client 发 form elicitation 并等回答 ----
     def ask_permission(self, sid, questions):
-        """把 AskUserQuestion 的每道题转成 ACP session/request_permission 发给 Orca。
+        """把 AskUserQuestion 的全部题目一次性转成 ACP elicitation/create（form 模式）发给 Orca。
 
-        一题一个请求（贴合 WorkBuddy 逐题交互，也贴合标准 ACP 单选语义）。
-        返回 [{option_index, option_text}, ...]；超时/拒绝返回 None 表示降级为「全部跳过」。
+        Orca 实测支持 form（回 result:{action,content}），能渲染 enum 选项按钮 +
+        string 输入框 + accept/cancel。用 form 替代旧的 request_permission，
+        换来「选项 + 取消不选」的原生体验。
+
+        返回 [{"index":..., "text":...}, ...]（handle_question 按此结构点击回填）：
+        - content 里每题的值按选项 label 反查 index（WorkBuddy 弹框只能按序点击）；
+        - action != accept / 超时 / 报错 / 无法解析 → 返回 None，由 handle_question 点「全部跳过」。
         """
-        if not PERM_ENABLED:
+        if not PERM_ENABLED or not questions:
             return None
-        answers = []
+        props = {}
+        field_map = []  # (field key, [option labels])，供回包按 label 反查 index
         for qi, q in enumerate(questions):
             qtext = q.get("question") or ""
             options = q.get("options") or []
-            # 构造 permission options：optionId 用序号，name 用选项 label
-            opts = [{"optionId": str(oi), "name": (o.get("label") or ""), "kind": "allow_once"}
-                    for oi, o in enumerate(options)]
-            with self.out_lock:
-                self.perm_seq += 1
-                rid = self.perm_seq
-                ev = threading.Event()
-                self.perm_wait[rid] = ev
-                self.perm_ans.pop(rid, None)
-            self.send({
-                "jsonrpc": "2.0", "id": rid,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": sid,
-                    "toolCall": {"title": "选择", "name": "AskUserQuestion",
-                                 "rawInput": {"question": qtext,
-                                              "index": qi + 1, "total": len(questions),
-                                              "options": opts}},
-                    "options": opts,
-                },
-            })
-            log("发 permission #%s：%s（%d 选项，等 %ds）"
-                % (rid, qtext[:50], len(opts), PERM_TIMEOUT))
-            got = ev.wait(PERM_TIMEOUT)
-            outcome = self.perm_ans.pop(rid, None)
-            self.perm_wait.pop(rid, None)
-            if not got or not outcome:
-                log("permission #%s 超时/无回答 → 全部跳过" % rid)
+            labels = [(o.get("label") or "") for o in options]
+            key = "q%d" % (qi + 1)
+            props[key] = {
+                "type": "string",
+                "title": ("%d. " % (qi + 1)) + qtext[:120],
+                "enum": labels,
+            }
+            field_map.append((key, labels))
+        eid = "ask-form-%d" % self.perm_seq
+        with self.out_lock:
+            self.perm_seq += 1
+            ev = threading.Event()
+            self.elicit_wait[eid] = ev
+            self.elicit_ans.pop(eid, None)
+        self.send({
+            "jsonrpc": "2.0", "id": eid, "method": "elicitation/create",
+            "params": {
+                "sessionId": sid,
+                "mode": "form",
+                "message": "请选择（共 %d 题）" % len(questions),
+                "requestedSchema": {"type": "object", "properties": props},
+            },
+        })
+        log("发 form elicitation #%s：%d 题，等 %ds" % (eid, len(questions), PERM_TIMEOUT))
+        got = ev.wait(PERM_TIMEOUT)
+        msg = self.elicit_ans.pop(eid, {})
+        self.elicit_wait.pop(eid, None)
+        if not got or not msg:
+            log("elicitation #%s 超时/无回复 → 全部跳过" % eid)
+            return None
+        if msg.get("error"):
+            log("elicitation #%s 报错 %r → 全部跳过" % (eid, msg.get("error")))
+            return None
+        result = msg.get("result") or {}
+        action = result.get("action")
+        content = result.get("content") or {}
+        if action != "accept":
+            log("elicitation #%s 用户动作=%r → 全部跳过" % (eid, action))
+            return None
+        answers = []
+        for key, labels in field_map:
+            val = content.get(key)
+            if val is None or val not in labels:
+                log("elicitation #%s 第 %s 题答案 %r 无法匹配 → 全部跳过" % (eid, key, val))
                 return None
-            oid = str(outcome.get("optionId") or outcome.get("option") or "")
-            oi = None
-            if oid.isdigit():
-                oi = int(oid)
-            else:
-                # name 兜底：client 回选项文本
-                for oi_o, o in enumerate(options):
-                    if oid == (o.get("label") or ""):
-                        oi = oi_o
-                        break
-            if oi is None or oi < 0 or oi >= len(options):
-                log("permission #%s 回答无法解析（%r）→ 全部跳过" % (rid, outcome))
-                return None
-            answers.append({"index": oi, "text": options[oi].get("label") or ""})
-            log("permission #%s 收到：%d=%s" % (rid, oi, answers[-1]["text"]))
+            answers.append({"index": labels.index(val), "text": val})
+        log("elicitation #%s 收到 %d 题答案" % (eid, len(answers)))
         return answers
 
     def handle_question(self, sid, r):
@@ -759,7 +770,7 @@ class WBridge:
             return
         with self.ui_lock:
             if answers is None:
-                log("permission 无答案 → 点「全部跳过」")
+                log("elicitation 无答案/取消 → 点「全部跳过」")
                 if page.question_present():
                     page.skip_question_all()
                 return
@@ -1168,7 +1179,18 @@ class WBridge:
             log("收到 permission #%s 回复：%r" % (rid, outcome))
             return
 
+        # elicitation/create 的回复（result 或 error 都收），命中 elicit_wait。
+        if method is None and rid in self.elicit_wait:
+            self.elicit_ans[rid] = msg
+            self.elicit_wait[rid].set()
+            log("收到 elicitation 回复 #%s：%r" % (rid, msg))
+            return
+
         if method == "initialize":
+            # 探测日志：记录 Orca 这个 Client 实际声明的能力，判断能否走 elicitation/create。
+            # 只打印，不改握手回包，不影响现有逻辑。
+            log("initialize 握手：protocolVersion=%r clientCapabilities=%r"
+                % (p.get("protocolVersion"), p.get("clientCapabilities")))
             self.reply(rid, {
                 "protocolVersion": 1,
                 "agentCapabilities": {"loadSession": True,
