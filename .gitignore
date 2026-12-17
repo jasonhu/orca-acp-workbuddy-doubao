@@ -5,3 +5,4 @@ __pycache__/
 doubao_sessions.json
 doubao_windows.json
 workbuddy_sessions.json
+workbuddy_push_state.json

@@ -70,13 +70,27 @@ SEL_Q_PAGEINFO = '[class*="_pageInfo_"]'
 SEL_Q_OPTKEY = '[data-opt-key]'          # 选项文本 span，按 DOM 顺序 = 选项序号
 SEL_Q_SKIPALL = '[class*="_skipAllBtn_"]' # 「全部跳过」按钮
 
-# permission 转发开关：默认开；Orca 不支持时可用 WB_MAC_PERM=0 关掉，退回旧行为。
-PERM_ENABLED = os.environ.get("WB_MAC_PERM", "1") not in ("0", "false", "False")
-PERM_TIMEOUT = int(os.environ.get("WB_MAC_PERM_TIMEOUT", "120"))  # 单题等 Orca 回答的秒数
-PERM_ID_BASE = 1_000_000        # 桥发给 client 的请求 id 起点，避开 client 自己的 1,2,3…
+# AskUserQuestion 转发总开关：默认开；Orca 不支持 form 时可用 WB_MAC_PERM=0 关掉。
+# 环境变量沿用历史名 WB_MAC_PERM / WB_MAC_PERM_TIMEOUT，保证已有配置兼容。
+ASK_FORM_ENABLED = os.environ.get("WB_MAC_PERM", "1") not in ("0", "false", "False")
+# AskUserQuestion 是「人在回路」交互：用户可能切走、思考几分钟才在 Orca 点选项。
+# 旧默认 120s 太短——现场实测用户点击抵达时等待窗口已关闭，回复被当未知方法丢弃，
+# WorkBuddy 端没人回填点击 → 问题框一直挂着。放宽到 30 分钟，并保留迟到回填兜底。
+ASK_FORM_TIMEOUT = int(os.environ.get("WB_MAC_PERM_TIMEOUT", "1800"))  # 主等待秒数
+ELICIT_GRACE = int(os.environ.get("WB_MAC_ELICIT_GRACE", "600"))       # 超时后仍接受迟到回填的秒数
+ASK_ID_BASE = 1_000_000         # 桥发给 client 的 form 请求 id 起点，避开 client 自己的 1,2,3…
 
 UI_LOCK_FILE = os.path.join(HERE, "workbuddy_ui.lock")
 SESSIONS_FILE = os.path.join(HERE, "workbuddy_sessions.json")
+# 持久化推送游标：cid -> {"pushed": [已推给 Orca 的 transcript 行 id]}。
+# 关键：kill 掉桥进程后内存 seen_ids 全丢，但 WorkBuddy 还在继续写那一轮；
+# 靠这份文件，重启后能把"已产出但没推过"的行接着推给 Orca（带备注）。
+PUSH_FILE = os.path.join(HERE, "workbuddy_push_state.json")
+# 简单模式：发送新消息前先等 WorkBuddy 空闲（status != working），
+# 避免新问题在 WorkBuddy 里排队、与上一轮串在一起。超时仍继续发，不卡死。
+IDLE_WAIT = int(os.environ.get("WB_MAC_IDLE_WAIT", "300"))
+CATCHUP_NOTE = "【续推】上一轮在中断后 WorkBuddy 已完成、但尚未送达的内容：\n\n"
+CANCEL_NOTE = "【已取消】以下是取消前 WorkBuddy 已完成的内容：\n\n"
 # 实测读到的完整清单（探测 --list-models 时用；运行时仍以界面为准）
 FALLBACK_MODELS = [
     "快速", "均衡", "极致", "Hy4", "Hy4 flash",
@@ -158,6 +172,31 @@ def save_cid_map(m):
         os.replace(tmp, SESSIONS_FILE)
     except Exception as e:
         log("保存会话表失败：%r" % (e,))
+
+
+def load_push_state():
+    """读持久化推送游标：cid -> {"pushed": [行 id, ...]}。"""
+    try:
+        with open(PUSH_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_push_state(st):
+    """原子落盘推送游标（每个 cid 只留去重后的 id 列表）。"""
+    try:
+        clean = {}
+        for cid, rec in st.items():
+            if isinstance(rec, dict):
+                clean[cid] = {"pushed": list(dict.fromkeys(rec.get("pushed") or []))}
+        tmp = "%s.%d.tmp" % (PUSH_FILE, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(clean, fh, ensure_ascii=False)
+        os.replace(tmp, PUSH_FILE)
+    except Exception as e:
+        log("保存推送游标失败：%r" % (e,))
 
 
 def transcript_file(cid):
@@ -566,11 +605,10 @@ class WBridge:
         self.cid_map = load_cid_map()
         self.pending = {}          # 桥 → 客户端 的请求（比如问题框）的等待表
         self.ask_seq = 0
-        self.perm_seq = PERM_ID_BASE
-        self.perm_wait = {}        # req_id -> threading.Event，等待 client 回答 permission
-        self.perm_ans = {}         # req_id -> 答案 dict（outcome）
+        self.ask_form_seq = ASK_ID_BASE  # elicitation/create 的请求 id 自增计数
         self.elicit_wait = {}      # req_id -> Event，等待 client 回答 elicitation/create（AskUserQuestion 用）
         self.elicit_ans = {}       # req_id -> 原始回复 msg（含 result / error）
+        self.push_state = load_push_state()   # cid -> {pushed:[行id]}，跨进程续推用
 
     # ---- 传输 ----
     def send(self, obj):
@@ -680,8 +718,125 @@ class WBridge:
             },
         })
 
+    # ---- 回吐：把 transcript 行推给 Orca，并记入持久化游标 ----
+    def emit_rows(self, sid, cid, rows):
+        """推一批行（正文/思考/工具），去重靠持久化游标，返回本次推送的事件数。
+
+        与 wait_answer 用同一套推送 + 记账逻辑；区别仅在于这里不判定"本轮完成"。
+        kill 重启续推、cancel 补推都走这里，保证推过的行不会再推第二遍。
+        """
+        rec = self.push_state.setdefault(cid, {"pushed": []})
+        pushed = set(rec.get("pushed") or [])
+        n = 0
+        for r in rows:
+            rid = r.get("id")
+            if not rid or rid in pushed:
+                continue
+            pushed.add(rid)
+            t = r.get("type")
+            txt = row_text(r)
+            if txt:
+                self.chunk(sid, txt + "\n\n")
+                n += 1
+                continue
+            if t == "reasoning":
+                self.thought(sid, reasoning_text(r))
+                n += 1
+                continue
+            if t == "function_call":
+                self.tool_call(sid, r)
+                n += 1
+                continue
+            if t == "function_call_result":
+                self.tool_result(sid, r)
+                n += 1
+                continue
+            # acp-terminal-state / meta / snapshot 不推内容，但越过即可
+        rec["pushed"] = list(pushed)
+        if n:
+            save_push_state(self.push_state)
+        return n
+
+    def catch_up(self, sid, sess):
+        """本轮发送前：把"上一轮已落盘但没推过"的行补推给 Orca（带备注）。
+
+        典型场景：kill 桥后 WorkBuddy 把上一轮尾巴继续写完，新桥起来时那些行
+        既不在新进程的 seen_ids 里、也从未发给 Orca。靠持久化游标识别：
+          - 游标不存在（本桥第一次见这个会话）→ 只建基线，不倒整段历史；
+          - 游标存在 → 以"游标最后一行"为锚，向后找到第一条 acp-terminal-state，
+            只补这段（游标所在那一轮）的输出行；后面更晚的轮次一律不碰。
+        """
+        cid = sess.get("cid")
+        if not cid:
+            return 0
+        rows = read_rows(cid)
+        if not rows:
+            return 0
+        OUT = ("reasoning", "function_call", "function_call_result")
+        is_out = lambda r: bool(row_text(r) or r.get("type") in OUT)
+        terms = [i for i, r in enumerate(rows) if r.get("type") == "acp-terminal-state"]
+
+        rec = self.push_state.get(cid)
+        if not rec:
+            # 迁移首次：本桥从没有这个会话的游标。把历史全标已推，不倒整段；
+            # 若至少两轮，把"最后一完整轮"（terms[-2] 与 terms[-1] 之间）留作待补——
+            # kill 常发生在轮尾写完却没送达时，宁可多补一轮也不漏。
+            if len(terms) < 2:
+                done = [r.get("id") for r in rows if r.get("id") and is_out(r)]
+                self.push_state[cid] = {"pushed": done}
+                save_push_state(self.push_state)
+                return 0
+            cut = terms[-2] + 1                       # 倒数第二个结束信号（含）之前的历史
+            done = [r.get("id") for r in rows[:cut] if r.get("id") and is_out(r)]
+            self.push_state[cid] = {"pushed": done}
+            save_push_state(self.push_state)
+            # 直接补最后一完整轮：terms[-2]+1 .. terms[-1]
+            fresh = [r for r in rows[cut:terms[-1]] if r.get("id") and is_out(r)]
+        else:
+            # 正常续推：以游标最后一行为锚，补它之后、下一条结束信号之前的输出行。
+            pushed = set(rec.get("pushed") or [])
+            anchor = -1
+            for i, r in enumerate(rows):
+                if r.get("id") in pushed:
+                    anchor = i
+            if anchor < 0:
+                return 0
+            end = -1
+            for i in range(anchor + 1, len(rows)):
+                if rows[i].get("type") == "acp-terminal-state":
+                    end = i
+                    break
+            if end < 0:
+                return 0          # 这一轮 WorkBuddy 还在写，留给 wait_answer
+            fresh = [r for r in rows[anchor + 1:end]
+                     if r.get("id") and r.get("id") not in pushed and is_out(r)]
+
+        if not fresh:
+            return 0
+        log("会话 %s 续推：补发 %d 行未推送内容" % (sid, len(fresh)))
+        self.chunk(sid, CATCHUP_NOTE)
+        return self.emit_rows(sid, cid, fresh)
+
+    def wait_idle(self, cid, sid):
+        """简单模式：发送前等 WorkBuddy 跑完上一轮（status != working）。
+
+        从源头避免新问题在 WorkBuddy 里排队、与上一轮串到同一份 transcript——
+        这样 wait_answer 不再需要 conversationRequestId 归属过滤那一大套。
+        超时只记日志、继续发送，不把用户卡在这里。
+        """
+        if not cid:
+            return
+        deadline = time.time() + IDLE_WAIT
+        st = None
+        while time.time() < deadline:
+            st, _ = db_row(cid)
+            if st != "working":
+                return
+            time.sleep(0.5)
+        log("会话 %s 等 WorkBuddy 空闲超时（status=%s），继续发送" % (sid, st))
+
     # ---- AskUserQuestion：向 client 发 form elicitation 并等回答 ----
-    def ask_permission(self, sid, questions):
+    def ask_form(self, sid, questions):
         """把 AskUserQuestion 的全部题目一次性转成 ACP elicitation/create（form 模式）发给 Orca。
 
         Orca 实测支持 form（回 result:{action,content}），能渲染 enum 选项按钮 +
@@ -692,7 +847,7 @@ class WBridge:
         - content 里每题的值按选项 label 反查 index（WorkBuddy 弹框只能按序点击）；
         - action != accept / 超时 / 报错 / 无法解析 → 返回 None，由 handle_question 点「全部跳过」。
         """
-        if not PERM_ENABLED or not questions:
+        if not ASK_FORM_ENABLED or not questions:
             return None
         props = {}
         field_map = []  # (field key, [option labels])，供回包按 label 反查 index
@@ -707,9 +862,9 @@ class WBridge:
                 "enum": labels,
             }
             field_map.append((key, labels))
-        eid = "ask-form-%d" % self.perm_seq
+        eid = "ask-form-%d" % self.ask_form_seq
         with self.out_lock:
-            self.perm_seq += 1
+            self.ask_form_seq += 1
             ev = threading.Event()
             self.elicit_wait[eid] = ev
             self.elicit_ans.pop(eid, None)
@@ -722,12 +877,20 @@ class WBridge:
                 "requestedSchema": {"type": "object", "properties": props},
             },
         })
-        log("发 form elicitation #%s：%d 题，等 %ds" % (eid, len(questions), PERM_TIMEOUT))
-        got = ev.wait(PERM_TIMEOUT)
+        log("发 form elicitation #%s：%d 题，等 %ds（迟到宽限 %ds）"
+            % (eid, len(questions), ASK_FORM_TIMEOUT, ELICIT_GRACE))
+        got = ev.wait(ASK_FORM_TIMEOUT)
+        # 主等待超时不立即拆等待表：用户在 Orca 的点击可能正在路上（切窗口/思考慢）。
+        # 关键——此刻绝不能点「全部跳过」关掉 WorkBuddy 弹框，否则迟到的点击无处回填。
+        # 再给一段宽限期，期间 handle() 仍能把回复投进 elicit_ans 并 set 同一个 ev。
+        if not got and ELICIT_GRACE > 0:
+            log("elicitation #%s 主等待 %ds 到点，进入 %ds 迟到宽限（保持弹框，不跳过）"
+                % (eid, ASK_FORM_TIMEOUT, ELICIT_GRACE))
+            got = ev.wait(ELICIT_GRACE)
         msg = self.elicit_ans.pop(eid, {})
         self.elicit_wait.pop(eid, None)
         if not got or not msg:
-            log("elicitation #%s 超时/无回复 → 全部跳过" % eid)
+            log("elicitation #%s 超时/无回复（含宽限）→ 全部跳过" % eid)
             return None
         if msg.get("error"):
             log("elicitation #%s 报错 %r → 全部跳过" % (eid, msg.get("error")))
@@ -764,7 +927,7 @@ class WBridge:
         if not questions:
             return
 
-        answers = self.ask_permission(sid, questions)
+        answers = self.ask_form(sid, questions)
         page = self.page
         if not page:
             return
@@ -967,6 +1130,10 @@ class WBridge:
                     raise RuntimeError("点不到「新建任务」")
                 sess["new_task"] = False
 
+            # 简单模式：先等 WorkBuddy 跑完上一轮，再把上一轮遗留的未推送内容
+            # 补推给 Orca（带备注）。这样新问题不会排队，也不用再按 req 归属过滤。
+            self.wait_idle(sess.get("cid"), sid)
+            self.catch_up(sid, sess)
             # 发送前记下已有行 id：这一轮新增的才回吐（发送后再记会吞掉第一步）
             sess["seen_ids"] = {r.get("id") for r in read_rows(sess.get("cid")) if r.get("id")}
             text = self.build_question(sess, text)
@@ -1013,10 +1180,18 @@ class WBridge:
 
     # ---- 等答案（不碰界面）----
     def wait_answer(self, sid, sess):
-        """按 transcript 的行逐条回吐。
+        """按 transcript 的行逐条回吐（简单模式）。
 
-        实测一轮里是 reasoning → function_call → function_call_result → assistant 文本
-        反复多轮，最后 acp-terminal-state 收尾。只取最后一条 assistant 就只剩结尾了。
+        一轮里是 reasoning → function_call → function_call_result → assistant 文本
+        反复多轮，最后 acp-terminal-state 收尾；逐行推才能保住思考/工具/正文的顺序。
+
+        简单模式的关键前置：send_prompt 里已经 wait_idle 等上一轮跑完、catch_up 把
+        上一轮残留补推干净，再记 seen_ids 基线。所以基线之后的行必然都属于本轮，
+        不必再按 conversationRequestId 做归属过滤——基线后的第一个 acp-terminal-state
+        就是本轮结束信号。
+
+        去重有两层：本轮 seen_ids（基线快照）+ 跨进程持久化游标 push_state。
+        取消（cancelled）时不再丢弃已落盘内容：把还没推过的行带备注补推给 Orca。
         """
         cid = sess.get("cid")
         if not cid:
@@ -1025,52 +1200,65 @@ class WBridge:
         emitted = 0
         t0 = time.time()
         last_size, last_change = 0, time.time()
+
+        def emit_new(rows):
+            """推基线之后、游标之后的新行（正文/思考/工具）；返回 (是否结束, 事件数)。"""
+            nonlocal emitted
+            finished = False
+            todo = []
+            for r in rows:
+                rid = r.get("id")
+                if not rid or rid in seen:
+                    continue
+                seen.add(rid)
+                if r.get("type") == "acp-terminal-state":
+                    finished = True
+                    continue
+                # AskUserQuestion 要即时弹框，不能攒到 emit_rows 批量里
+                if (r.get("type") == "function_call"
+                        and (r.get("name") or "") == "AskUserQuestion"
+                        and ASK_FORM_ENABLED):
+                    try:
+                        self.handle_question(sid, r)
+                    except Exception as e:
+                        log("处理 AskUserQuestion 失败：%r" % (e,))
+                todo.append(r)
+            if todo:
+                emitted += self.emit_rows(sid, cid, todo)
+            return finished
+
         while time.time() - t0 < TIMEOUT:
             if sess["cancelled"].is_set():
+                # 取消：先把已落盘但没推过的行补推（带备注），再停 WorkBuddy。
+                # 旧实现在这里直接 return，用户看到的"做了很多工作却一条没收到"就是这么来的。
+                try:
+                    rows = read_rows(cid)
+                    rec = self.push_state.setdefault(cid, {"pushed": []})
+                    pushed = set(rec.get("pushed") or [])
+                    fresh = [r for r in rows
+                             if r.get("id") and r.get("id") not in pushed
+                             and (row_text(r) or r.get("type") in
+                                  ("reasoning", "function_call", "function_call_result"))]
+                    if fresh:
+                        log("会话 %s 取消：补推 %d 行已完成内容" % (sid, len(fresh)))
+                        self.chunk(sid, CANCEL_NOTE)
+                        emitted += self.emit_rows(sid, cid, fresh)
+                except Exception as e:
+                    log("会话 %s 取消补推失败：%r" % (sid, e))
                 try:
                     with self.ui_lock:
                         self.page and self.page.stop_js()
                 except Exception:
                     pass
                 sess["seen_ids"] = seen
+                save_push_state(self.push_state)
                 return None, emitted
             rows = read_rows(cid)
-            finished = False
-            for r in rows:
-                rid = r.get("id")
-                if not rid or rid in seen:
-                    continue
-                seen.add(rid)
-                t = r.get("type")
-                # 正文仍走 agent_message_chunk（Orca 正文区）
-                txt = row_text(r)
-                if txt:
-                    self.chunk(sid, txt + "\n\n")
-                    emitted += 1
-                    continue
-                # 思考 / 工具调用 → ACP 语义事件（Orca 折叠区）
-                if t == "reasoning":
-                    self.thought(sid, reasoning_text(r))
-                    emitted += 1
-                    continue
-                if t == "function_call":
-                    self.tool_call(sid, r)
-                    emitted += 1
-                    if PERM_ENABLED and (r.get("name") or "") == "AskUserQuestion":
-                        try:
-                            self.handle_question(sid, r)
-                        except Exception as e:
-                            log("处理 AskUserQuestion 失败：%r" % (e,))
-                    continue
-                if t == "function_call_result":
-                    self.tool_result(sid, r)
-                    emitted += 1
-                    continue
-                if t == "acp-terminal-state":
-                    finished = True
+            finished = emit_new(rows)
             sess["seen_ids"] = seen
             if finished:
                 log("会话 %s 完成（%d 个语义事件）" % (sid, emitted))
+                save_push_state(self.push_state)
                 return True, emitted
 
             f = transcript_file(cid)
@@ -1090,8 +1278,10 @@ class WBridge:
                         self.page and self.page.stop_js()
                 except Exception:
                     pass
+                save_push_state(self.push_state)
                 return False, emitted
             time.sleep(1.0)
+        save_push_state(self.push_state)
         return False, emitted
 
     def wait_dom(self, sess, timeout=90):
@@ -1166,19 +1356,6 @@ class WBridge:
     def handle(self, msg):
         method, rid, p = msg.get("method"), msg.get("id"), (msg.get("params") or {})
 
-        # client 对 session/request_permission 的回复：无 method，有 id，命中 pending。
-        # outcome 常见形状：{"outcome":"selected","optionId":"0"} 或直接 {"optionId":"0"}。
-        if method is None and rid in self.perm_wait:
-            result = msg.get("result") or {}
-            outcome = result.get("outcome")
-            if not isinstance(outcome, dict):
-                # 兼容 client 把 optionId 直接放 result 里
-                outcome = result if ("optionId" in result or "option" in result) else {}
-            self.perm_ans[rid] = outcome
-            self.perm_wait[rid].set()
-            log("收到 permission #%s 回复：%r" % (rid, outcome))
-            return
-
         # elicitation/create 的回复（result 或 error 都收），命中 elicit_wait。
         if method is None and rid in self.elicit_wait:
             self.elicit_ans[rid] = msg
@@ -1220,6 +1397,13 @@ class WBridge:
                     log("会话 %s 恢复对话 %s" % (sid, known[:8]))
                 log("session/%s -> %s" % ("new" if method == "session/new" else "load", sid))
                 self.reply(rid, {"sessionId": sid, "configOptions": self.config_options()})
+                # kill 后重启：Orca 往往先 load 再发消息。趁握手补推上一轮遗留内容，
+                # 用户不提新问题也能看到中断前 WorkBuddy 已完成的部分。
+                if known:
+                    try:
+                        self.catch_up(sid, self.sessions[sid])
+                    except Exception as e:
+                        log("会话 %s load 续推失败：%r" % (sid, e))
             except Exception as e:
                 log("建会话失败：%r" % (e,))
                 self.reply(rid, error={"code": -32603, "message": str(e)[:300]})
@@ -1275,6 +1459,13 @@ class WBridge:
             threading.Thread(target=self.run_turn, args=(sid, rid, text), daemon=True).start()
             return
         if rid is not None:
+            if method is None:
+                # 无 method 的 {id,result/error} 是「回复」，不是请求。走到这里说明对应请求
+                # 已超时/已处理（等待表被拆），典型就是用户迟到点击。只需记录，绝不能再
+                # reply(rid,{}) —— 对一条回复再回回复会让 Orca 侧困惑根本原因。
+                log("迟到的回复（请求已结束，忽略）：id=%s result=%r"
+                    % (rid, (msg.get("result") or msg.get("error"))))
+                return
             log("未知方法，回空：%s" % method)
             self.reply(rid, {})
 
